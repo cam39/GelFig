@@ -6,7 +6,7 @@
 
 ## 快速开始
 
-- **在线使用**：直接打开 **GelFig 在线版**（https://cam39.github.io/GelFig/，零安装、纯静态）。
+- **在线使用**：直接打开 [GelFig 在线版](https://cam39.github.io/GelFig/)（零安装、纯静态）。
 - **本地离线使用**：下载仓库后，双击 `启动GelFig.command`（macOS）或用桌面 Chrome / Edge 直接打开 `index.html`（或 `GelFig.html`）即可使用。
 - **推荐命名格式**：`日期 细胞系 分组 蛋白名 曝光时间.tif`，对照图末尾加 `MERGE`，例如：
   - `20260501 HEK293T input GAPDH 1s.tif` + `20260501 HEK293T input GAPDH 1s MERGE.tif`
