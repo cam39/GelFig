@@ -7656,7 +7656,6 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
   const findMergeFor = (f) =>
     allMerges.find((g) => g.key === f.key && g.w === f.w && g.h === f.h) ||
     files.find((g) => g.merge && g.key === f.key && g.w === f.w && g.h === f.h) ||
-    allMerges.find((g) => g.w === f.w && g.h === f.h) ||
     null
 
   const measureFile = async (f) => {

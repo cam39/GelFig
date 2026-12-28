@@ -1242,7 +1242,9 @@ export function isLoadingControlName(name) {
 }
 
 // ECL-first horizontal band peak & autocorrelation sample lane estimator.
-// Operates strictly inside the Marker-excluded sample box and is immune to Marker-edge padding bloat.
+// Operates strictly inside the Marker-excluded sample box.
+// Uses vertical core-band focusing + dark-band island counting with valley-prominence merging,
+// handling weak/missing lanes (1-2x gap pitch) and falling back to band-width-constrained unbiased ACF.
 export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
   if (!eclImg || !eclImg.pixels || !box || !Number.isFinite(box.w) || box.w < 40) {
     return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
@@ -1251,46 +1253,72 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
   const x0 = Math.max(0, Math.round(box.x))
   const x1 = Math.min(w - 1, Math.round(box.x + box.w))
   const bw = x1 - x0
-  const y0 = Math.max(0, Math.round(box.y - Math.min(45, box.h * 0.5)))
-  const y1 = Math.min(h - 1, Math.round(box.y + box.h + Math.min(25, box.h * 0.25)))
-  if (bw < 40 || y1 - y0 < 8) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+  const by0 = Math.max(0, Math.round(box.y))
+  const by1 = Math.min(h - 1, Math.round(box.y + box.h))
+  const bh = by1 - by0
+  if (bw < 40 || bh < 6) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
 
+  // Estimate bright background inside the crop box
   const bgSamples = []
-  for (let y = y0; y <= y1; y += 3) {
-    for (let x = x0; x <= x1; x += 8) bgSamples.push(p[y * w + x])
+  const syStep = Math.max(1, Math.floor(bh / 24))
+  const sxStep = Math.max(4, Math.floor(bw / 64))
+  for (let y = by0; y <= by1; y += syStep) {
+    for (let x = x0; x <= x1; x += sxStep) bgSamples.push(p[y * w + x])
   }
   bgSamples.sort((a, b) => a - b)
   const bg = bgSamples[Math.floor(bgSamples.length * 0.9)] || 245
 
+  // 1. Locate the strongest vertical core row-band (ignores lower faint/partial cleaved bands)
+  const rowScore = new Float32Array(bh)
+  const colStep = Math.max(2, Math.floor(bw / 180))
+  for (let r = 0; r < bh; r++) {
+    const y = by0 + r
+    let sum = 0
+    let cnt = 0
+    for (let x = x0; x <= x1; x += colStep) {
+      const d = bg - p[y * w + x]
+      if (d > 8) sum += d
+      cnt++
+    }
+    rowScore[r] = cnt ? sum / cnt : 0
+  }
+  let bestR = 0
+  let bestRowScore = -1
+  for (let r = 0; r < bh; r++) {
+    if (rowScore[r] > bestRowScore) {
+      bestRowScore = rowScore[r]
+      bestR = r
+    }
+  }
+  const halfCore = Math.max(3, Math.min(12, Math.round(bh * 0.22)))
+  const cy0 = Math.max(by0, by0 + bestR - halfCore)
+  const cy1 = Math.min(by1, by0 + bestR + halfCore)
+
+  // 2. Build horizontal darkness profile across the core band
   const prof = new Float32Array(bw)
-  const colVals = []
+  const cyStep = Math.max(1, Math.floor((cy1 - cy0) / 10))
   for (let i = 0; i < bw; i++) {
     const x = x0 + i
-    colVals.length = 0
-    for (let y = y0; y <= y1; y += 2) {
-      const d = bg - p[y * w + x]
-      if (d > 0) colVals.push(d)
-    }
-    if (!colVals.length) continue
-    colVals.sort((a, b) => b - a)
-    const take = Math.max(2, Math.min(10, Math.floor(colVals.length * 0.25)))
     let sum = 0
-    for (let k = 0; k < take; k++) sum += colVals[k]
-    prof[i] = sum / take
+    let cnt = 0
+    for (let y = cy0; y <= cy1; y += cyStep) {
+      const d = bg - p[y * w + x]
+      if (d > 0) sum += d
+      cnt++
+    }
+    prof[i] = cnt ? sum / cnt : 0
   }
 
+  // Gentle 2-pass box smoothing (keeps tight white inter-lane gaps crisp)
   const smooth = new Float32Array(bw)
   const tmp = new Float32Array(bw)
-  const rad = Math.max(3, Math.min(8, Math.round(bw / 160)))
+  const rad = Math.max(2, Math.min(5, Math.round(bw / 220)))
   for (let i = 0; i < bw; i++) {
     let sum = 0
     let cnt = 0
     for (let k = -rad; k <= rad; k++) {
       const j = i + k
-      if (j >= 0 && j < bw) {
-        sum += prof[j]
-        cnt++
-      }
+      if (j >= 0 && j < bw) { sum += prof[j]; cnt++ }
     }
     tmp[i] = sum / cnt
   }
@@ -1299,110 +1327,224 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
     let cnt = 0
     for (let k = -rad; k <= rad; k++) {
       const j = i + k
-      if (j >= 0 && j < bw) {
-        sum += tmp[j]
-        cnt++
-      }
+      if (j >= 0 && j < bw) { sum += tmp[j]; cnt++ }
     }
     smooth[i] = sum / cnt
   }
 
   let maxV = 0
-  let meanV = 0
-  for (let i = 0; i < bw; i++) {
-    if (smooth[i] > maxV) maxV = smooth[i]
-    meanV += smooth[i]
-  }
-  meanV /= bw
+  for (let i = 0; i < bw; i++) if (smooth[i] > maxV) maxV = smooth[i]
   if (maxV < 12) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
 
-  const minLag = Math.max(42, Math.round(bw / 22))
-  const maxLag = Math.min(260, Math.round(bw / 2.2))
-  let denom = 0
-  for (let i = 0; i < bw; i++) {
-    const d = smooth[i] - meanV
-    denom += d * d
+  // 3. Connected dark-band island extraction (try multi-threshold, pick cleanest separation)
+  const extractIslands = (frac) => {
+    const th = Math.max(7, maxV * frac)
+    const minW = Math.max(6, Math.round(bw / 85))
+    const raw = []
+    let inRun = false
+    let s = 0
+    for (let i = 0; i < bw; i++) {
+      if (smooth[i] >= th) {
+        if (!inRun) { inRun = true; s = i }
+      } else if (inRun) {
+        if (i - s >= minW) raw.push({ x1: s, x2: i - 1 })
+        inRun = false
+      }
+    }
+    if (inRun && bw - s >= minW) raw.push({ x1: s, x2: bw - 1 })
+
+    const makeIsland = (x1r, x2r) => {
+      let peakV = 0
+      let peakX = Math.round((x1r + x2r) / 2)
+      let wSum = 0
+      let wxSum = 0
+      for (let i = x1r; i <= x2r; i++) {
+        const v = smooth[i]
+        if (v > peakV) { peakV = v; peakX = i }
+        wSum += v
+        wxSum += v * i
+      }
+      return {
+        x1: x1r,
+        x2: x2r,
+        w: x2r - x1r + 1,
+        cx: wSum > 0 ? wxSum / wSum : (x1r + x2r) / 2,
+        peakV,
+        peakX,
+      }
+    }
+
+    let islands = raw.map((r) => makeIsland(r.x1, r.x2))
+    // Merge adjacent islands if separated only by a shallow dip (prevents splitting flat/overexposed bands)
+    let merged = true
+    while (merged && islands.length > 1) {
+      merged = false
+      const next = []
+      for (let i = 0; i < islands.length; i++) {
+        if (i < islands.length - 1) {
+          const a = islands[i]
+          const b = islands[i + 1]
+          let minValley = Infinity
+          for (let x = a.x2; x <= b.x1; x++) {
+            if (smooth[x] < minValley) minValley = smooth[x]
+          }
+          const refPeak = Math.min(a.peakV, b.peakV)
+          const gap = b.x1 - a.x2
+          if (minValley > refPeak * 0.68 || (gap <= 2 && minValley > refPeak * 0.5)) {
+            next.push(makeIsland(a.x1, b.x2))
+            i++
+            merged = true
+            continue
+          }
+        }
+        next.push(islands[i])
+      }
+      islands = next
+    }
+    return islands
   }
-  const acf = new Float32Array(maxLag + 1)
-  for (let lag = minLag; lag <= maxLag; lag++) {
-    let num = 0
-    const n = bw - lag
-    for (let i = 0; i < n; i++) num += (smooth[i] - meanV) * (smooth[i + lag] - meanV)
-    acf[lag] = denom > 1e-6 ? num / denom : 0
+
+  // Evaluate candidate thresholds; mild threshold catches weak lanes, mid threshold separates close strong lanes
+  const candFracs = [0.22, 0.14, 0.30, 0.09]
+  let bestIslandEval = null
+  for (const frac of candFracs) {
+    const islands = extractIslands(frac)
+    if (islands.length < 3 || islands.length > 24) continue
+    const gaps = []
+    for (let i = 1; i < islands.length; i++) {
+      gaps.push(islands[i].cx - islands[i - 1].cx)
+    }
+    const sortedGaps = [...gaps].sort((a, b) => a - b)
+    // Lower quartile-ish anchor resists 2x missing-lane gaps (e.g. blank Lane 4 in a 6-lane blot)
+    const qIdx = Math.max(0, Math.min(sortedGaps.length - 1, Math.floor(sortedGaps.length * 0.35)))
+    const qGap = sortedGaps[qIdx]
+    const baseGaps = sortedGaps.filter((g) => g >= qGap * 0.72 && g <= qGap * 1.42)
+    if (!baseGaps.length) continue
+    const pitch = baseGaps.reduce((s, v) => s + v, 0) / baseGaps.length
+    const widths = islands.map((it) => it.w).sort((a, b) => a - b)
+    const medW = widths[Math.floor(widths.length / 2)]
+    // Physical sanity: center-to-center pitch must exceed typical band width
+    if (pitch < Math.max(24, medW * 0.92)) continue
+
+    // Compute regularity & missing-lane steps
+    let totalSteps = 0
+    let maxRatioErr = 0
+    let okGaps = 0
+    for (const g of gaps) {
+      const steps = Math.max(1, Math.min(3, Math.round(g / pitch)))
+      const err = Math.abs(g / pitch - steps) / steps
+      if (err > maxRatioErr) maxRatioErr = err
+      if (err <= 0.28) okGaps++
+      totalSteps += steps
+    }
+    const reg = okGaps / gaps.length
+    let lanes = 1 + totalSteps
+    // Check if there is a clearly blank full lane at either end of the crop box
+    const leftMargin = islands[0].cx
+    const rightMargin = bw - 1 - islands[islands.length - 1].cx
+    if (leftMargin > pitch * 1.05 && leftMargin < pitch * 2.5) {
+      lanes += Math.max(0, Math.round(leftMargin / pitch - 0.5))
+    }
+    if (rightMargin > pitch * 1.05 && rightMargin < pitch * 2.5) {
+      lanes += Math.max(0, Math.round(rightMargin / pitch - 0.5))
+    }
+    // Check consistency with full box width (gentle bonus when span fills box well)
+    const boxEst = Math.round(bw / pitch)
+    const spanRatio = (islands[islands.length - 1].cx - islands[0].cx) / Math.max(1, bw)
+    const score =
+      reg * 0.55 +
+      (1 - Math.min(1, maxRatioErr * 2)) * 0.2 +
+      Math.min(1, spanRatio / 0.72) * 0.15 +
+      (Math.abs(lanes - boxEst) <= 1 ? 0.1 : 0) +
+      (frac === 0.22 ? 0.03 : 0)
+    if (!bestIslandEval || score > bestIslandEval.score) {
+      bestIslandEval = {
+        lanes: Math.max(2, Math.min(24, lanes)),
+        peakCount: islands.length,
+        pitch: Math.round(pitch),
+        medW,
+        conf: Number(Math.min(0.99, Math.max(0.35, score)).toFixed(2)),
+        score,
+        reg,
+      }
+    }
   }
+
+  if (bestIslandEval && bestIslandEval.reg >= 0.7 && bestIslandEval.conf >= 0.62) {
+    return {
+      lanes: bestIslandEval.lanes,
+      peakCount: bestIslandEval.peakCount,
+      pitch: bestIslandEval.pitch,
+      acf: 0,
+      conf: bestIslandEval.conf,
+    }
+  }
+
+  // 4. Fallback: unbiased Pearson ACF constrained by measured band width (prevents 2x/3x harmonic splitting)
+  const fallbackIslands = extractIslands(0.25)
+  const fbWidths = fallbackIslands.map((it) => it.w).sort((a, b) => a - b)
+  const medBandW = fbWidths.length ? fbWidths[Math.floor(fbWidths.length / 2)] : 0
+  const minLag = Math.max(36, Math.round(bw / 20), Math.round(medBandW * 1.12))
+  const maxLag = Math.min(Math.round(bw * 0.48), Math.max(minLag + 10, Math.round(bw / 2.2)))
 
   let bestLag = 0
   let bestAcf = 0
-  const acfPeaks = []
-  for (let lag = minLag + 2; lag <= maxLag - 2; lag++) {
-    if (
-      acf[lag] > 0.22 &&
-      acf[lag] >= acf[lag - 1] &&
-      acf[lag] >= acf[lag + 1] &&
-      acf[lag] >= acf[lag - 2] &&
-      acf[lag] >= acf[lag + 2]
-    ) {
-      acfPeaks.push({ lag, r: acf[lag] })
+  if (maxLag > minLag + 4) {
+    const acf = new Float32Array(maxLag + 1)
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      const n = bw - lag
+      let m1 = 0
+      let m2 = 0
+      for (let i = 0; i < n; i++) {
+        m1 += smooth[i]
+        m2 += smooth[i + lag]
+      }
+      m1 /= n
+      m2 /= n
+      let num = 0
+      let d1 = 0
+      let d2 = 0
+      for (let i = 0; i < n; i++) {
+        const a = smooth[i] - m1
+        const b = smooth[i + lag] - m2
+        num += a * b
+        d1 += a * a
+        d2 += b * b
+      }
+      const den = Math.sqrt(d1 * d2)
+      acf[lag] = den > 1e-6 ? num / den : 0
     }
-  }
-  if (acfPeaks.length) {
-    const topR = Math.max(...acfPeaks.map((pk) => pk.r))
-    const fund = acfPeaks.find((pk) => pk.r >= topR * 0.75) || acfPeaks[0]
-    bestLag = fund.lag
-    bestAcf = fund.r
-  }
-
-  const minSep = bestLag ? Math.round(bestLag * 0.62) : Math.max(36, Math.round(bw / 20))
-  const thresh = Math.max(10, maxV * 0.16)
-  const rawPeaks = []
-  for (let i = 4; i < bw - 4; i++) {
-    const v = smooth[i]
-    if (v < thresh) continue
-    let isMax = true
-    for (let k = -4; k <= 4; k++) {
-      if (smooth[i + k] > v) {
-        isMax = false
-        break
+    for (let lag = minLag + 2; lag <= maxLag - 2; lag++) {
+      if (
+        acf[lag] > 0.25 &&
+        acf[lag] >= acf[lag - 1] &&
+        acf[lag] >= acf[lag + 1] &&
+        acf[lag] >= acf[lag - 2] &&
+        acf[lag] >= acf[lag + 2]
+      ) {
+        if (acf[lag] > bestAcf) {
+          bestAcf = acf[lag]
+          bestLag = lag
+        }
       }
     }
-    if (isMax) rawPeaks.push({ x: i, v })
-  }
-  rawPeaks.sort((a, b) => b.v - a.v)
-  const peaks = []
-  for (const pk of rawPeaks) {
-    if (peaks.every((q) => Math.abs(q.x - pk.x) >= minSep)) peaks.push(pk)
-  }
-  peaks.sort((a, b) => a.x - b.x)
-
-  const diffs = []
-  for (let i = 1; i < peaks.length; i++) {
-    const d = peaks[i].x - peaks[i - 1].x
-    if (d >= minLag && d <= maxLag) diffs.push(d)
-  }
-  diffs.sort((a, b) => a - b)
-  const medDiff = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 0
-
-  let pitch = 0
-  if (bestLag && medDiff && Math.abs(bestLag - medDiff) / Math.max(bestLag, medDiff) < 0.2) {
-    pitch = bestLag * 0.5 + medDiff * 0.5
-  } else if (bestAcf >= 0.4 && bestLag) {
-    pitch = bestLag
-  } else if (medDiff) {
-    pitch = medDiff
   }
 
-  let lanes = pitch ? Math.round(bw / pitch) : peaks.length
-  if (peaks.length >= 3 && pitch) {
-    const span = peaks[peaks.length - 1].x - peaks[0].x
-    if (span >= bw * 0.72 && Math.abs(lanes - peaks.length) <= 1) {
-      lanes = peaks.length
+  if (bestIslandEval) {
+    return {
+      lanes: bestIslandEval.lanes,
+      peakCount: bestIslandEval.peakCount,
+      pitch: bestIslandEval.pitch,
+      acf: Number(bestAcf.toFixed(2)),
+      conf: bestIslandEval.conf,
     }
   }
-  lanes = Math.max(0, Math.min(24, lanes))
-  const conf = Math.min(1, bestAcf * 0.6 + (peaks.length >= 4 ? 0.4 : peaks.length * 0.08))
+  const pitch = bestLag || 0
+  const lanes = pitch ? Math.max(2, Math.min(24, Math.round(bw / pitch))) : fallbackIslands.length
+  const conf = Math.min(1, Math.max(0, bestAcf * 0.75 + (fallbackIslands.length >= 3 ? 0.2 : 0)))
   return {
     lanes,
-    peakCount: peaks.length,
+    peakCount: fallbackIslands.length,
     pitch: Math.round(pitch),
     acf: Number(bestAcf.toFixed(2)),
     conf: Number(conf.toFixed(2)),
