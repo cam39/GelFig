@@ -2353,7 +2353,7 @@ function overlaySvg(isMerge) {
         '</text>'
     }
 
-    const hr = Math.max(3.5, cw * 0.004)
+    const hr = Math.max(4.5, cw * 0.0046)
     for (const [cx, cy] of [
       [b.x, b.y],
       [b.x + b.w, b.y],
@@ -3239,18 +3239,18 @@ function hitTestExclusionEdge(pt, tol) {
   return null
 }
 
-function hitTestCropBox(pt, box, tol) {
+function hitTestCropBox(pt, box, tol, cornerTol = tol * 1.65) {
   if (!box) return null
+  if (Math.hypot(pt.x - box.x, pt.y - box.y) <= cornerTol) return 'nw'
+  if (Math.hypot(pt.x - (box.x + box.w), pt.y - box.y) <= cornerTol) return 'ne'
+  if (Math.hypot(pt.x - box.x, pt.y - (box.y + box.h)) <= cornerTol) return 'sw'
+  if (Math.hypot(pt.x - (box.x + box.w), pt.y - (box.y + box.h)) <= cornerTol) return 'se'
   const nearL = Math.abs(pt.x - box.x) <= tol
   const nearR = Math.abs(pt.x - (box.x + box.w)) <= tol
   const nearT = Math.abs(pt.y - box.y) <= tol
   const nearB = Math.abs(pt.y - (box.y + box.h)) <= tol
   const inX = pt.x >= box.x - tol && pt.x <= box.x + box.w + tol
   const inY = pt.y >= box.y - tol && pt.y <= box.y + box.h + tol
-  if (nearL && nearT) return 'nw'
-  if (nearR && nearT) return 'ne'
-  if (nearL && nearB) return 'sw'
-  if (nearR && nearB) return 'se'
   if (nearT && inX) return 'n'
   if (nearB && inX) return 's'
   if (nearL && inY) return 'w'
@@ -3971,15 +3971,14 @@ document.onpointerdown = (e) => {
     return
   }
 
-  const exHit = hitTestExclusionEdge(pt, tol)
-  if (exHit && (draft.tool === 'exclude' || draft.tool === 'crop')) {
-    pushDraftUndo()
-    drag = { kind: 'ex-edge', idx: exHit.idx, side: exHit.side, el, moved: false }
-    el.setPointerCapture(e.pointerId)
-    return
-  }
-
   if (draft.tool === 'exclude') {
+    const exHit = hitTestExclusionEdge(pt, tol)
+    if (exHit) {
+      pushDraftUndo()
+      drag = { kind: 'ex-edge', idx: exHit.idx, side: exHit.side, el, moved: false }
+      el.setPointerCapture(e.pointerId)
+      return
+    }
     pushDraftUndo()
     const sx = Math.max(0, Math.min(draft.leveling.canvasW, Math.round(pt.x)))
     drag = { kind: 'exclude', el, startX: sx, curX: sx }
@@ -3990,6 +3989,15 @@ document.onpointerdown = (e) => {
 
   const b = draft.box
   const hit = hitTestCropBox(pt, b, tol)
+  if (!hit || hit === 'move') {
+    const exHit = hitTestExclusionEdge(pt, tol)
+    if (exHit) {
+      pushDraftUndo()
+      drag = { kind: 'ex-edge', idx: exHit.idx, side: exHit.side, el, moved: false }
+      el.setPointerCapture(e.pointerId)
+      return
+    }
+  }
   pushDraftUndo()
   const p = { x: Math.round(pt.x), y: Math.round(pt.y) }
   drag = {
@@ -4305,12 +4313,16 @@ document.onpointermove = (e) => {
       if (draft.tool === 'crop') {
         const pt = relative(el, e)
         const tol = svgPxTolerance(el, 9)
-        const exHit = hitTestExclusionEdge(pt, tol)
-        if (exHit) {
-          el.style.cursor = 'col-resize'
+        const hit = hitTestCropBox(pt, draft.box, tol)
+        if (hit && hit !== 'move') {
+          el.style.cursor = cursorByHit[hit]
         } else {
-          const hit = hitTestCropBox(pt, draft.box, tol)
-          el.style.cursor = hit ? cursorByHit[hit] : 'crosshair'
+          const exHit = hitTestExclusionEdge(pt, tol)
+          if (exHit) {
+            el.style.cursor = 'col-resize'
+          } else {
+            el.style.cursor = hit ? cursorByHit[hit] : 'crosshair'
+          }
         }
       } else {
         el.style.cursor = ''
