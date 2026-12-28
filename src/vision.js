@@ -457,16 +457,18 @@ export function isPointInMembrane(x, y, membrane, marginPx = 2) {
 // Physics-based Marker & non-sample (pen/edge) column detection inside the membrane.
 // Prestained Marker bands & pen marks are dark on Merge and absent on ECL,
 // whereas sample chemiluminescent bands are dark on BOTH Merge and ECL.
-// Works reliably on full membranes AND thin cut strips (even with only 1-2 Marker bands left).
+// Uses local column background (resists edge vignetting/shading) + ECL sample-column shield
+// (never lets Marker exclusion invade real ECL sample lanes) + dust-resistant smoothing.
 export function detectMarkerColumns(mergeImg, eclImg, membrane) {
-  const { w, pixels: mp } = mergeImg
+  const { w, h, pixels: mp } = mergeImg
   const ep = eclImg ? eclImg.pixels : null
   const { bbox, memBg } = membrane
   const stepX = Math.max(1, Math.round(bbox.w / 240))
   const stepY = Math.max(1, Math.round(bbox.h / 200))
 
-  // Estimate ECL background inside membrane
+  // Estimate global ECL background & noise floor (MAD) inside membrane
   let eclBg = 240
+  let eclMad = 2
   if (ep) {
     const sample = []
     for (let y = bbox.y; y < bbox.y + bbox.h; y += Math.max(2, stepY * 3)) {
@@ -475,54 +477,139 @@ export function detectMarkerColumns(mergeImg, eclImg, membrane) {
       }
     }
     sample.sort((a, b) => a - b)
-    if (sample.length) eclBg = percentileFromSorted(sample, 0.85)
+    if (sample.length) {
+      eclBg = percentileFromSorted(sample, 0.85)
+      const med = percentileFromSorted(sample, 0.5)
+      const devs = sample.map((v) => Math.abs(v - med)).sort((a, b) => a - b)
+      eclMad = Math.max(1.5, percentileFromSorted(devs, 0.5))
+    }
   }
 
-  const mDarkCut = Math.max(22, Math.min(48, (memBg - membrane.threshold) * 0.36))
-  const diffCut = 15
-  const colHits = []
+  const mDarkCut = Math.max(24, Math.min(50, (memBg - membrane.threshold) * 0.38))
+  const diffCut = 18
+  const eclBandCut = Math.max(22, Math.min(55, eclMad * 5.5))
+  const eclHaloCut = Math.max(14, Math.min(32, eclMad * 3.5))
 
+  // Sample columns across membrane width
+  const cols = []
   for (let x = bbox.x + 2; x < bbox.x + bbox.w - 2; x += stepX) {
     const span = membraneVerticalSpanAtX(membrane, x)
     if (!span || span.bot - span.top < 20) continue
-    const yMargin = Math.max(5, Math.round((span.bot - span.top) * 0.05))
+    // 8% top/bottom margin clears dark cut-edge shadows on thin PVDF/NC strips
+    const yMargin = Math.max(6, Math.round((span.bot - span.top) * 0.08))
     const yTop = span.top + yMargin
     const yBot = span.bot - yMargin
     if (yBot - yTop < 12) continue
+
+    // Local column baselines (85th percentile along Y) absorb gradual edge vignetting/shading
+    // while clamping against solid-ink columns (which drop far below global memBg).
+    const mColVals = []
+    const eColVals = []
+    for (let y = yTop; y <= yBot; y += stepY) {
+      mColVals.push((mp[y * w + x - 1] + mp[y * w + x] + mp[y * w + x + 1]) / 3)
+      if (ep) eColVals.push(ep[y * w + x])
+    }
+    mColVals.sort((a, b) => a - b)
+    const colMemP85 = percentileFromSorted(mColVals, 0.85)
+    // Allow up to 24 gray-levels of smooth edge vignetting, but never lower baseline into solid ink
+    const localMemBg = Math.max(memBg - 24, Math.min(memBg + 12, colMemP85))
+
+    let localEclBg = eclBg
+    if (eColVals.length) {
+      eColVals.sort((a, b) => a - b)
+      const colEclP85 = percentileFromSorted(eColVals, 0.85)
+      localEclBg = Math.max(eclBg - 20, Math.min(eclBg + 12, colEclP85))
+    }
+
+    // Check coherent ECL sample band presence in this column (7x5 box average rejects 1-3px dust specks)
+    let hasEclBand = false
+    let eclBandRows = 0
+    let eclPeak = 0
+    const rowEclDark = ep ? new Float32Array(Math.ceil((yBot - yTop) / stepY) + 1) : null
+    if (ep) {
+      const rx = Math.min(3, Math.max(1, Math.floor(bbox.w * 0.0025)))
+      const ry = Math.min(2, Math.max(1, Math.floor((yBot - yTop) * 0.012)))
+      let ri = 0
+      for (let y = yTop; y <= yBot; y += stepY, ri++) {
+        let sum = 0
+        let cnt = 0
+        const yy0 = Math.max(0, y - ry)
+        const yy1 = Math.min(h - 1, y + ry)
+        const xx0 = Math.max(0, x - rx)
+        const xx1 = Math.min(w - 1, x + rx)
+        for (let yy = yy0; yy <= yy1; yy++) {
+          const off = yy * w
+          for (let xx = xx0; xx <= xx1; xx++) {
+            sum += ep[off + xx]
+            cnt++
+          }
+        }
+        const eAvg = cnt ? sum / cnt : localEclBg
+        const eDark = Math.max(0, localEclBg - eAvg)
+        rowEclDark[ri] = eDark
+        if (eDark > eclPeak) eclPeak = eDark
+        if (eDark >= eclBandCut) eclBandRows++
+      }
+      const minBandRows = Math.max(2, Math.round(((yBot - yTop) / stepY) * 0.03))
+      hasEclBand = eclPeak >= eclBandCut * 1.2 && eclBandRows >= minBandRows
+    }
 
     let totalRows = 0
     let mergeOnlyRows = 0
     let inBand = false
     let runStart = 0
+    let runLen = 0
     let runPeak = 0
     const bands = []
 
-    for (let y = yTop; y <= yBot; y += stepY) {
+    const nRowSamples = rowEclDark ? rowEclDark.length : 0
+    for (let y = yTop, ri = 0; y <= yBot; y += stepY, ri++) {
       totalRows++
       const mVal = (mp[y * w + x - 1] + mp[y * w + x] + mp[y * w + x + 1]) / 3
-      const mDark = Math.max(0, memBg - mVal)
-      const eDark = ep ? Math.max(0, eclBg - ep[y * w + x]) : 0
-      const mergeOnly = ep ? mDark >= mDarkCut && mDark - eDark >= diffCut : mDark >= mDarkCut
+      const mDark = Math.max(0, localMemBg - mVal)
+
+      // Check local vertical neighborhood (+/- 2 sampled rows) for ECL signal to suppress band-halo jitter
+      let nearEcl = false
+      let eDark = 0
+      if (rowEclDark) {
+        const r0 = Math.max(0, ri - 2)
+        const r1 = Math.min(nRowSamples - 1, ri + 2)
+        for (let k = r0; k <= r1; k++) {
+          if (rowEclDark[k] > eDark) eDark = rowEclDark[k]
+        }
+        if (eDark >= eclHaloCut) nearEcl = true
+      }
+
+      const mergeOnly = ep
+        ? !nearEcl && mDark >= mDarkCut && mDark - eDark >= diffCut
+        : mDark >= mDarkCut
 
       if (mergeOnly) {
         mergeOnlyRows++
         if (!inBand) {
           inBand = true
           runStart = y
+          runLen = 1
           runPeak = mDark
-        } else if (mDark > runPeak) {
-          runPeak = mDark
+        } else {
+          runLen++
+          if (mDark > runPeak) runPeak = mDark
         }
       } else if (inBand) {
-        bands.push({ x, y: Math.round((runStart + y) / 2), strength: runPeak })
+        // Ignore single-row dust specks unless clearly strong
+        if (runLen >= 2 || runPeak >= mDarkCut * 1.35) {
+          bands.push({ x, y: Math.round((runStart + y) / 2), strength: runPeak })
+        }
         inBand = false
       }
     }
-    if (inBand) bands.push({ x, y: Math.round((runStart + yBot) / 2), strength: runPeak })
+    if (inBand && (runLen >= 2 || runPeak >= mDarkCut * 1.35)) {
+      bands.push({ x, y: Math.round((runStart + yBot) / 2), strength: runPeak })
+    }
 
     const ratio = mergeOnlyRows / Math.max(1, totalRows)
     const relX = (x - bbox.x) / bbox.w
-    const isNearEdge = relX < 0.2 || relX > 0.8
+    const isNearEdge = relX < 0.16 || relX > 0.84
 
     // Merge close band detections vertically
     const minSep = Math.max(6, Math.round((yBot - yTop) * 0.04))
@@ -536,26 +623,49 @@ export function detectMarkerColumns(mergeImg, eclImg, membrane) {
       }
     }
 
-    // Trigger condition:
-    // - Near left/right edge (within 20%): >= 10% Merge-only dark pixels (catches thin cut strips with 1-2 bands & pen marks!)
-    // - Interior (middle Marker): >= 8% Merge-only dark pixels AND >= 2 bands, or >= 12% Merge-only dark pixels.
-    const isMarkerCol = isNearEdge
-      ? ratio >= 0.1 || mergedBands.length >= 2
-      : (ratio >= 0.08 && mergedBands.length >= 2) || ratio >= 0.14
+    // Raw Merge-only trigger (ECL sample-column shield applied after 2-column continuity filter)
+    const rawMarkerCol = isNearEdge
+      ? (ratio >= 0.08 && mergedBands.length >= 2) || ratio >= 0.13
+      : (ratio >= 0.08 && mergedBands.length >= 2) || ratio >= 0.16
 
-    if (isMarkerCol) {
-      colHits.push({ x, bands: mergedBands, ratio })
-    }
+    cols.push({ x, bands: mergedBands, ratio, eclPeak, hasEclBandRaw: hasEclBand, hasEclBand: false, rawMarkerCol, isMarkerCol: false })
   }
 
+  // Filter ECL sample-column shield: require >= 2 adjacent columns AND >= 20% of global ECL peak
+  // so stray 2-3px dust specks over a Marker/margin never disable Marker exclusion.
+  let globalEclPeak = 0
+  for (const c of cols) {
+    if (c.eclPeak > globalEclPeak) globalEclPeak = c.eclPeak
+  }
+  const relEclCut = globalEclPeak * 0.2
+  for (let i = 0; i < cols.length; i++) {
+    const c = cols[i]
+    const strong = c.hasEclBandRaw && c.eclPeak >= relEclCut
+    const leftOk = i > 0 && cols[i - 1].hasEclBandRaw && cols[i - 1].eclPeak >= relEclCut
+    const rightOk = i + 1 < cols.length && cols[i + 1].hasEclBandRaw && cols[i + 1].eclPeak >= relEclCut
+    c.hasEclBand = strong && (leftOk || rightOk)
+    c.isMarkerCol = c.rawMarkerCol && !c.hasEclBand
+  }
+
+  const colHits = cols.filter((c) => c.isMarkerCol)
   if (!colHits.length) return []
 
-  // Group adjacent hit columns into contiguous exclusion zones
-  const maxGap = Math.max(stepX * 3, Math.round(bbox.w * 0.024))
+  // Helper: check if any coherent ECL sample column lies strictly between xA and xB
+  const hasEclBetween = (xA, xB) => {
+    const lo = Math.min(xA, xB)
+    const hi = Math.max(xA, xB)
+    for (const c of cols) {
+      if (c.x >= lo && c.x <= hi && c.hasEclBand) return true
+    }
+    return false
+  }
+
+  // Group adjacent hit columns into contiguous exclusion zones, NEVER bridging across an ECL sample lane
+  const maxGap = Math.max(stepX * 3, Math.round(bbox.w * 0.022))
   const clusters = []
   let cur = null
   for (const col of colHits) {
-    if (!cur || col.x - cur.x2 > maxGap) {
+    if (!cur || col.x - cur.x2 > maxGap || hasEclBetween(cur.x2, col.x)) {
       cur = { x1: col.x, x2: col.x, cols: [col] }
       clusters.push(cur)
     } else {
@@ -564,7 +674,8 @@ export function detectMarkerColumns(mergeImg, eclImg, membrane) {
     }
   }
 
-  const pad = Math.max(4, Math.round(bbox.w * 0.01))
+  // Tight inner padding (0.4% of membrane width, ~3-5px) prevents creeping onto adjacent sample bands
+  const pad = Math.max(2, Math.round(bbox.w * 0.004))
   const rawZones = []
   for (const cl of clusters) {
     const rawW = cl.x2 - cl.x1 + stepX
@@ -577,9 +688,32 @@ export function detectMarkerColumns(mergeImg, eclImg, membrane) {
     let x1 = Math.max(bbox.x, cl.x1 - pad)
     let x2 = Math.min(bbox.x + bbox.w, cl.x2 + stepX + pad)
     // CRITICAL: Any left/right Marker near the membrane edge MUST swallow the outer margin
-    // (including handwritten pen marks) so no tiny sliver is left on the outside of the Marker!
-    if (side === 'left' && x1 - bbox.x < bbox.w * 0.18) x1 = bbox.x
-    if (side === 'right' && bbox.x + bbox.w - x2 < bbox.w * 0.18) x2 = bbox.x + bbox.w
+    // (including handwritten pen marks) ONLY if no ECL sample lane sits outside it!
+    if (side === 'left' && x1 - bbox.x < bbox.w * 0.18 && !hasEclBetween(bbox.x, x1)) x1 = bbox.x
+    if (side === 'right' && bbox.x + bbox.w - x2 < bbox.w * 0.18 && !hasEclBetween(x2, bbox.x + bbox.w)) {
+      x2 = bbox.x + bbox.w
+    }
+
+    // Final ECL guardrail: trim inner edges so an exclusion zone NEVER overlaps an ECL sample column
+    const eclClearance = Math.max(2, stepX)
+    if (side === 'left' || side === 'middle') {
+      for (const c of cols) {
+        if (c.hasEclBand && c.x >= cl.x1 && c.x <= x2) {
+          x2 = Math.min(x2, c.x - eclClearance)
+          break
+        }
+      }
+    }
+    if (side === 'right' || side === 'middle') {
+      for (let i = cols.length - 1; i >= 0; i--) {
+        const c = cols[i]
+        if (c.hasEclBand && c.x >= x1 && c.x <= cl.x2 + stepX) {
+          x1 = Math.max(x1, c.x + eclClearance)
+          break
+        }
+      }
+    }
+    if (x2 - x1 < Math.max(5, stepX * 2)) continue
 
     const midCol = cl.cols[Math.floor(cl.cols.length / 2)]
     rawZones.push({
@@ -591,12 +725,12 @@ export function detectMarkerColumns(mergeImg, eclImg, membrane) {
     })
   }
 
-  // Merge overlapping/adjacent zones (e.g. pen mark + left Marker merged into one clean left exclusion)
+  // Merge overlapping/adjacent zones (e.g. pen mark + edge Marker), NEVER merging across an ECL sample lane
   rawZones.sort((a, b) => a.x1 - b.x1)
   const zones = []
   for (const z of rawZones) {
     const prev = zones[zones.length - 1]
-    if (prev && z.x1 <= prev.x2 + Math.round(bbox.w * 0.015)) {
+    if (prev && z.x1 <= prev.x2 + Math.round(bbox.w * 0.015) && !hasEclBetween(prev.x2, z.x1)) {
       prev.x2 = Math.max(prev.x2, z.x2)
       if (z.bands.length > prev.bands.length) prev.bands = z.bands
     } else {
