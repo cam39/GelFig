@@ -2086,7 +2086,41 @@ function runMultiBandCheck() {
   )
 }
 
-function runDraftAnalysis({ keepBox = false, keepExclusions = false } = {}) {
+function triggerPanelLaneEstIfNeeded(snapDraft) {
+  if (!snapDraft || s.laneCountLocked || s.rows.length || snapDraft.editId || snapDraft._userEditedCount) return
+  const targetPanel = s
+  if (targetPanel._laneEstRunning) return
+  targetPanel._laneEstRunning = true
+  estimatePanelSampleLanes(snapDraft)
+    .then((estRes) => {
+      targetPanel._laneEstRunning = false
+      if (!estRes || estRes.lanes < 2) return
+      if (targetPanel.laneCountLocked) return
+      targetPanel.laneCountLocked = true
+      targetPanel.laneCountSource = estRes.source || ''
+      if (estRes.fileId && !targetPanel.loadingControlFileId && estRes.isLC) {
+        targetPanel.loadingControlFileId = estRes.fileId
+      }
+      if (s === targetPanel) {
+        setPanelLaneCount(estRes.lanes, true)
+        if (draft === snapDraft && !draft._userEditedCount) {
+          draft.count = estRes.lanes
+          if (draft.boxSource === 'auto') {
+            runDraftAnalysis({ keepBox: false, keepExclusions: true })
+          }
+          updateOverlaysOnly(false)
+          render()
+        }
+        const srcLabel = estRes.isLC ? '内参 ' + estRes.source : estRes.source
+        toast('已按 ' + srcLabel + ' 锁定本 Panel 为 ' + estRes.lanes + ' 条样品泳道')
+      }
+    })
+    .catch(() => {
+      targetPanel._laneEstRunning = false
+    })
+}
+
+function runDraftAnalysis({ keepBox = false, keepExclusions = false, deferLaneEst = false } = {}) {
   const { eclData, mergeData, leveling, membraneIndex, intervalIndex } = draft
   const isLC = !!(draft.f && isLoadingControlName(draft.label || draft.f.label || draft.f.name || ''))
   const res = analyzePair(eclData, mergeData, {
@@ -2106,40 +2140,9 @@ function runDraftAnalysis({ keepBox = false, keepExclusions = false } = {}) {
     draft.boxSource = res.box ? 'auto' : 'manual'
     if ((s.laneCountLocked || s.rows.length > 0) && !draft._userEditedCount) {
       draft.count = s.count
-    } else if (!s.laneCountLocked && !s.rows.length && !draft.editId && !draft._userEditedCount) {
+    } else if (!deferLaneEst) {
       // Panel-level one-time sample lane estimation (loading control first, else max-band blot)
-      const targetPanel = s
-      if (!targetPanel._laneEstRunning) {
-        targetPanel._laneEstRunning = true
-        const snapDraft = draft
-        estimatePanelSampleLanes(snapDraft)
-          .then((estRes) => {
-            targetPanel._laneEstRunning = false
-            if (!estRes || estRes.lanes < 2) return
-            if (targetPanel.laneCountLocked) return
-            targetPanel.laneCountLocked = true
-            targetPanel.laneCountSource = estRes.source || ''
-            if (estRes.fileId && !targetPanel.loadingControlFileId && estRes.isLC) {
-              targetPanel.loadingControlFileId = estRes.fileId
-            }
-            if (s === targetPanel) {
-              setPanelLaneCount(estRes.lanes, true)
-              if (draft === snapDraft && !draft._userEditedCount) {
-                draft.count = estRes.lanes
-                if (draft.boxSource === 'auto') {
-                  runDraftAnalysis({ keepBox: false, keepExclusions: true })
-                }
-                updateOverlaysOnly(false)
-                render()
-              }
-              const srcLabel = estRes.isLC ? '内参 ' + estRes.source : estRes.source
-              toast('已按 ' + srcLabel + ' 锁定本 Panel 为 ' + estRes.lanes + ' 条样品泳道')
-            }
-          })
-          .catch(() => {
-            targetPanel._laneEstRunning = false
-          })
-      }
+      triggerPanelLaneEstIfNeeded(draft)
     }
   }
   updateDraftBoxCheck()
@@ -2320,8 +2323,9 @@ async function openCrop(f, editId = null) {
     autoLevelInfo: null,
   }
   rebuildDraftImages(true)
-  runDraftAnalysis({ keepBox: !!r, keepExclusions: !!r?.exclusions })
-  if (!r && autoLevelEnabled && !isLeveled(draft.leveling)) {
+  const willTryAutoLevel = !r && autoLevelEnabled && !isLeveled(draft.leveling)
+  runDraftAnalysis({ keepBox: !!r, keepExclusions: !!r?.exclusions, deferLaneEst: willTryAutoLevel })
+  if (willTryAutoLevel) {
     const memTilt = draft.analysis?.membranes?.[draft.membraneIndex]?.tiltDeg || 0
     const lev = estimateAutoLevelAngle(draft.eclData, draft.box, memTilt)
     if (lev && Math.abs(lev.angleDeg) >= 0.6) {
@@ -2329,6 +2333,8 @@ async function openCrop(f, editId = null) {
       draft.autoLevelInfo = lev
       rebuildDraftImages(true)
       runDraftAnalysis({ keepBox: false, keepExclusions: false })
+    } else {
+      triggerPanelLaneEstIfNeeded(draft)
     }
   }
   setDefaultDraftView()
