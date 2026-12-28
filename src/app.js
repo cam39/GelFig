@@ -7465,12 +7465,16 @@ async function save(blob, name) {
       previewable,
     }
   }
+  const safeName =
+    String(name || 'GelFig_Export')
+      .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '_')
+      .replace(/[.\s]+$/, '') || 'GelFig_Export'
   if (exportDirHandle) {
     try {
       const targetDir = exportUseSubfolder
         ? await exportDirHandle.getDirectoryHandle('GelFig_Export', { create: true })
         : exportDirHandle
-      const fh = await targetDir.getFileHandle(name, { create: true })
+      const fh = await targetDir.getFileHandle(safeName, { create: true })
       const writable = await fh.createWritable()
       await writable.write(blob)
       await writable.close()
@@ -7482,7 +7486,7 @@ async function save(blob, name) {
   const url = URL.createObjectURL(blob),
     a = document.createElement('a')
   a.href = url
-  a.download = name
+  a.download = safeName
   a.click()
   setTimeout(() => URL.revokeObjectURL(url), 30000)
   return false
@@ -11909,7 +11913,7 @@ document.addEventListener(
       if (!svgEl) return
       if (e.ctrlKey || e.metaKey || e.altKey || cropWheelZoom) {
         e.preventDefault()
-        const sensitivity = e.ctrlKey ? 0.012 : 0.0025
+        const sensitivity = e.ctrlKey && Math.abs(e.deltaY) < 40 ? 0.012 : 0.0022
         const factor = Math.exp(-e.deltaY * sensitivity)
         zoomDraftAt(factor, e.clientX, e.clientY, svgEl)
         return
@@ -11930,7 +11934,7 @@ document.addEventListener(
       if (!stageEl) return
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault()
-        const sensitivity = e.ctrlKey ? 0.01 : 0.0025
+        const sensitivity = e.ctrlKey && Math.abs(e.deltaY) < 40 ? 0.01 : 0.0022
         const factor = Math.exp(-e.deltaY * sensitivity)
         zoom = Math.max(0.5, Math.min(4, Math.round(zoom * factor * 100) / 100))
         fit()
