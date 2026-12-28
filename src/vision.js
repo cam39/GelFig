@@ -1005,10 +1005,11 @@ function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot, opts = {}) 
     const spanLanes = eclFit.spanLanes || eclFit.lanes
     const tightL = Math.max(sx1, Math.round(eclFit.firstCx - eclFit.pitch * 0.52))
     const tightR = Math.min(sx2, Math.round(eclFit.lastCx + eclFit.pitch * 0.52))
+    const bothMarkersBounded = !!(opts.hasLeftMarker && opts.hasRightMarker)
     const shouldTightHug =
       isLC ||
       (expectedLanes > 0 && spanLanes >= expectedLanes) ||
-      (expectedLanes <= 0 && eclFit.peakCount >= 5 && eclFit.conf >= 0.72)
+      (expectedLanes <= 0 && !bothMarkersBounded && eclFit.peakCount >= 5 && eclFit.conf >= 0.72)
     if (shouldTightHug && tightR - tightL >= Math.max(40, eclFit.pitch * 2)) {
       finalL = tightL
       finalR = tightR
@@ -1112,6 +1113,8 @@ export function analyzePair(eclImg, mergeImg, opts = {}) {
   const detOpts = {
     isLoadingControl: !!opts.isLoadingControl,
     expectedLanes: Number(opts.expectedLanes) || 0,
+    hasLeftMarker: exclusions.some((e) => e.side === 'left'),
+    hasRightMarker: exclusions.some((e) => e.side === 'right'),
   }
   const evals = intervals.map((iv) => {
     const vSpan = safeVerticalBounds(membrane, iv.x1, iv.x2, 4)

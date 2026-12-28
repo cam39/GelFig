@@ -2126,6 +2126,9 @@ function runDraftAnalysis({ keepBox = false, keepExclusions = false } = {}) {
               setPanelLaneCount(estRes.lanes, true)
               if (draft === snapDraft && !draft._userEditedCount) {
                 draft.count = estRes.lanes
+                if (draft.boxSource === 'auto') {
+                  runDraftAnalysis({ keepBox: false, keepExclusions: true })
+                }
                 updateOverlaysOnly(false)
                 render()
               }
