@@ -840,7 +840,9 @@ export function verifyCropBox(box, imgW, imgH, membrane = null, exclusions = [])
   }
   const overlappingExclusions = []
   for (const ex of exclusions || []) {
-    if (box.x < ex.x2 && box.x + box.w > ex.x1) {
+    // Allow 4px edge-grazing tolerance so snug manual crop boxes next to dashed Marker guides don't falsely turn red
+    const overlapPx = Math.min(box.x + box.w, ex.x2) - Math.max(box.x, ex.x1)
+    if (overlapPx > 4) {
       overlappingExclusions.push(ex)
     }
   }
@@ -856,8 +858,9 @@ export function verifyCropBox(box, imgW, imgH, membrane = null, exclusions = [])
 }
 
 // Detect ECL target band strictly inside valid sample interval [sx1, sx2] x [safeTop, safeBot].
-// Uses per-column local background baseline so diffuse ECL smudges do not bloat vertical height.
-function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot) {
+// Uses per-column local background baseline + ECL-first horizontal anchoring so faint/missed Markers
+// never stretch the crop box into Marker lanes, while preserving genuine blank/KO outer lanes.
+function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot, opts = {}) {
   const { w, pixels: p } = eclImg
   const sw = sx2 - sx1
   const sh = safeBot - safeTop
@@ -982,8 +985,43 @@ function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot) {
     }
   }
 
-  // Keep full valid sample interval [sx1, sx2] horizontally so weak/empty outer lanes are preserved.
-  const box = clip({ x: sx1, y: cropTop, w: sx2 - sx1, h: cropH }, eclImg.w, eclImg.h)
+  // ECL-first horizontal anchoring: fit regular ECL band islands inside [sx1, sx2].
+  // On loading controls (or blots where all expected lanes are visible, or >= 5 clean regular bands),
+  // anchor tightly to [firstBand.cx - 0.52*pitch, lastBand.cx + 0.52*pitch] so faint/missed Markers
+  // on either side NEVER pull the crop box over Marker lanes or invent phantom lane counts.
+  let finalL = sx1
+  let finalR = sx2
+  const rawBox = clip({ x: sx1, y: cropTop, w: sx2 - sx1, h: cropH }, eclImg.w, eclImg.h)
+  const isLC = !!opts.isLoadingControl
+  const expectedLanes = Number(opts.expectedLanes) || 0
+  const eclFit = analyzeEclSampleLanes(eclImg, rawBox, null, { isLoadingControl: isLC })
+  if (
+    eclFit.peakCount >= 3 &&
+    eclFit.pitch >= 16 &&
+    eclFit.conf >= 0.62 &&
+    Number.isFinite(eclFit.firstCx) &&
+    Number.isFinite(eclFit.lastCx)
+  ) {
+    const spanLanes = eclFit.spanLanes || eclFit.lanes
+    const tightL = Math.max(sx1, Math.round(eclFit.firstCx - eclFit.pitch * 0.52))
+    const tightR = Math.min(sx2, Math.round(eclFit.lastCx + eclFit.pitch * 0.52))
+    const shouldTightHug =
+      isLC ||
+      (expectedLanes > 0 && spanLanes >= expectedLanes) ||
+      (expectedLanes <= 0 && eclFit.peakCount >= 5 && eclFit.conf >= 0.72)
+    if (shouldTightHug && tightR - tightL >= Math.max(40, eclFit.pitch * 2)) {
+      finalL = tightL
+      finalR = tightR
+      estimatedLanes = spanLanes
+    } else if (expectedLanes > 0 && spanLanes < expectedLanes) {
+      // Target protein with genuine blank/KO outer lanes: keep blank lanes, but cap excess missed-Marker slack
+      const maxExtra = Math.round((expectedLanes - spanLanes + 0.65) * eclFit.pitch)
+      finalL = Math.max(sx1, Math.round(eclFit.firstCx - maxExtra))
+      finalR = Math.min(sx2, Math.round(eclFit.lastCx + maxExtra))
+    }
+  }
+
+  const box = clip({ x: finalL, y: cropTop, w: Math.max(16, finalR - finalL), h: cropH }, eclImg.w, eclImg.h)
   return {
     box,
     detectedPeaks: peaks,
@@ -1071,10 +1109,14 @@ export function analyzePair(eclImg, mergeImg, opts = {}) {
     }
   }
 
+  const detOpts = {
+    isLoadingControl: !!opts.isLoadingControl,
+    expectedLanes: Number(opts.expectedLanes) || 0,
+  }
   const evals = intervals.map((iv) => {
     const vSpan = safeVerticalBounds(membrane, iv.x1, iv.x2, 4)
     if (!vSpan) return { iv, vSpan: null, det: null }
-    const det = detectEclBandInInterval(workEcl, iv.x1, iv.x2, vSpan.top, vSpan.bot)
+    const det = detectEclBandInInterval(workEcl, iv.x1, iv.x2, vSpan.top, vSpan.bot, detOpts)
     return { iv, vSpan, det }
   })
 
@@ -1124,7 +1166,7 @@ export function analyzePair(eclImg, mergeImg, opts = {}) {
     }
   }
 
-  const markerEst = estimateLanesFromMarkers(chosen.det.box, exclusions, chosen.det.estimatedLanes, workMerge, null, workEcl)
+  const markerEst = estimateLanesFromMarkers(chosen.det.box, exclusions, chosen.det.estimatedLanes, workMerge, null, workEcl, detOpts)
   let finalEstimatedLanes = markerEst >= 2 ? markerEst : chosen.det.estimatedLanes
 
   const check = verifyCropBox(chosen.det.box, workEcl.w, workEcl.h, membrane, exclusions)
@@ -1379,9 +1421,9 @@ export function isLoadingControlName(name) {
 // Operates strictly inside the Marker-excluded sample box.
 // Uses vertical core-band focusing + dark-band island counting with valley-prominence merging,
 // handling weak/missing lanes (1-2x gap pitch) and falling back to band-width-constrained unbiased ACF.
-export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
+export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
   if (!eclImg || !eclImg.pixels || !box || !Number.isFinite(box.w) || box.w < 40) {
-    return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+    return { lanes: 0, spanLanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
   }
   const { w, h, pixels: p } = eclImg
   const x0 = Math.max(0, Math.round(box.x))
@@ -1572,15 +1614,19 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
       totalSteps += steps
     }
     const reg = okGaps / gaps.length
-    let lanes = 1 + totalSteps
-    // Check if there is a clearly blank full lane at either end of the crop box
-    const leftMargin = islands[0].cx
-    const rightMargin = bw - 1 - islands[islands.length - 1].cx
-    if (leftMargin > pitch * 1.05 && leftMargin < pitch * 2.5) {
-      lanes += Math.max(0, Math.round(leftMargin / pitch - 0.5))
-    }
-    if (rightMargin > pitch * 1.05 && rightMargin < pitch * 2.5) {
-      lanes += Math.max(0, Math.round(rightMargin / pitch - 0.5))
+    const spanLanes = 1 + totalSteps
+    let lanes = spanLanes
+    // Only infer blank outer lanes on non-loading-control blots (loading controls like Actin/GAPDH
+    // never have intentional empty outer lanes — wide outer margins are missed faint Markers!)
+    if (!opts.isLoadingControl) {
+      const leftMargin = islands[0].cx
+      const rightMargin = bw - 1 - islands[islands.length - 1].cx
+      if (leftMargin > pitch * 1.15 && leftMargin < pitch * 1.9) {
+        lanes += 1
+      }
+      if (rightMargin > pitch * 1.15 && rightMargin < pitch * 1.9) {
+        lanes += 1
+      }
     }
     // Check consistency with full box width (gentle bonus when span fills box well)
     const boxEst = Math.round(bw / pitch)
@@ -1594,8 +1640,11 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
     if (!bestIslandEval || score > bestIslandEval.score) {
       bestIslandEval = {
         lanes: Math.max(2, Math.min(24, lanes)),
+        spanLanes: Math.max(2, Math.min(24, spanLanes)),
         peakCount: islands.length,
         pitch: Math.round(pitch),
+        firstCx: x0 + islands[0].cx,
+        lastCx: x0 + islands[islands.length - 1].cx,
         medW,
         conf: Number(Math.min(0.99, Math.max(0.35, score)).toFixed(2)),
         score,
@@ -1607,8 +1656,11 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
   if (bestIslandEval && bestIslandEval.reg >= 0.7 && bestIslandEval.conf >= 0.62) {
     return {
       lanes: bestIslandEval.lanes,
+      spanLanes: bestIslandEval.spanLanes,
       peakCount: bestIslandEval.peakCount,
       pitch: bestIslandEval.pitch,
+      firstCx: bestIslandEval.firstCx,
+      lastCx: bestIslandEval.lastCx,
       acf: 0,
       conf: bestIslandEval.conf,
     }
@@ -1667,8 +1719,11 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
   if (bestIslandEval) {
     return {
       lanes: bestIslandEval.lanes,
+      spanLanes: bestIslandEval.spanLanes,
       peakCount: bestIslandEval.peakCount,
       pitch: bestIslandEval.pitch,
+      firstCx: bestIslandEval.firstCx,
+      lastCx: bestIslandEval.lastCx,
       acf: Number(bestAcf.toFixed(2)),
       conf: bestIslandEval.conf,
     }
@@ -1693,12 +1748,13 @@ export function estimateLanesFromMarkers(
   mergeImg = null,
   leveling = null,
   eclImg = null,
+  opts = {},
 ) {
   if (!box || !Number.isFinite(box.w) || box.w < 20) {
     return fallbackLanes >= 2 ? fallbackLanes : 0
   }
   if (eclImg && eclImg.pixels) {
-    const eclRes = analyzeEclSampleLanes(eclImg, box, leveling)
+    const eclRes = analyzeEclSampleLanes(eclImg, box, leveling, opts)
     if (eclRes.lanes >= 2 && eclRes.lanes <= 24 && (eclRes.conf >= 0.4 || eclRes.peakCount >= 3)) {
       return eclRes.lanes
     }

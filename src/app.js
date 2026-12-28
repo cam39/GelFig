@@ -1147,6 +1147,7 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
     saveState()
     let totalAdded = 0
     let restoredCount = 0
+    const batchIssues = []
     const createdPanels = []
     const sortedSubs = [...multi.subs].sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
     for (let idx = 0; idx < sortedSubs.length; idx++) {
@@ -1169,8 +1170,9 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
       }
       createdPanels.push({ panel: targetPanel, subName, subItems })
       const subTiffs = subItems.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._'))
-      await ingest(subTiffs, [], false, '', '', isFileProto, true)
-      totalAdded += subTiffs.length
+      const beforeIssues = batchIssues.length
+      await ingest(subTiffs, [], false, '', '', isFileProto, true, batchIssues)
+      totalAdded += Math.max(0, subTiffs.length - (batchIssues.length - beforeIssues))
     }
     // Priority 1: Root folder .gel.json restores all Panels at once
     if (multi.rootProjects.length) {
@@ -1183,7 +1185,15 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
           p.lastProjectFileName = latest.file.name
         }
         render()
-        return '已识别 ' + sortedSubs.length + ' 个子文件夹并自动恢复总工程（' + latest.file.name + '）'
+        if (batchIssues.length) showImportIssuesDialog(batchIssues, totalAdded)
+        return (
+          '已识别 ' +
+          sortedSubs.length +
+          ' 个子文件夹并自动恢复总工程（' +
+          latest.file.name +
+          '）' +
+          (batchIssues.length ? ' · ' + batchIssues.length + ' 张未读入' : '')
+        )
       }
     }
     // Priority 2: Per-subfolder .gel.json restores each matching Panel
@@ -1204,13 +1214,15 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
     draft = null
     saveAutosave()
     render()
+    if (batchIssues.length) showImportIssuesDialog(batchIssues, totalAdded)
     return (
       '已按子文件夹自动创建 ' +
       sortedSubs.length +
       ' 个 Panel（共 ' +
       totalAdded +
       ' 张 TIFF）' +
-      (restoredCount ? '，并自动恢复了 ' + restoredCount + ' 个子工程' : '')
+      (restoredCount ? '，并自动恢复了 ' + restoredCount + ' 个子工程' : '') +
+      (batchIssues.length ? ' · ' + batchIssues.length + ' 张未读入' : '')
     )
   }
   if (inputs.length && !projects.length && (s.fileIds.length > 0 || s.rows.length > 0)) {
@@ -1252,6 +1264,29 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
   return await ingest(list, skipped, false, '', '', isFileProto)
 }
 
+let lastImportIssues = []
+function showImportIssuesDialog(issues, addedCount = 0) {
+  if (!Array.isArray(issues) || !issues.length) return
+  lastImportIssues = [...issues]
+  dialog(
+    '部分 TIFF 未能导入（' + issues.length + ' 张）',
+    '<p style="margin-top:0">本次成功导入 <b>' +
+      addedCount +
+      '</b> 张 TIFF，另有 <b style="color:#dc2626">' +
+      issues.length +
+      '</b> 张未读入。常见原因包括单张超过 40 MB、使用了暂不支持的压缩/位深格式或文件损坏：</p>' +
+      '<div style="max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:var(--bg-soft,#f8fafc);font-size:12px;line-height:1.65">' +
+      issues
+        .map((msg, i) => '<div>' + (i + 1) + '. ' + esc(msg) + '</div>')
+        .join('') +
+      '</div>' +
+      '<div class="row" style="margin-top:14px;justify-content:flex-end;gap:8px">' +
+      btn('copyimportissues', '复制失败名单', 'outline') +
+      btn('close', '我知道了', 'primary') +
+      '</div>',
+  )
+}
+
 async function ingest(
   list,
   skipped = [],
@@ -1260,6 +1295,7 @@ async function ingest(
   customLetter = '',
   isFileProto = false,
   silent = false,
+  issuesOut = null,
 ) {
   const inputs = list.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._')),
     projects = list.filter((e) => /\.gel\.json$/i.test(e.file.name))
@@ -1320,7 +1356,9 @@ async function ingest(
         addedToPanel++
       }
     } catch (e) {
-      issues.push(file.name + ' · ' + e.message)
+      const msg = (path ? path : '') + file.name + ' · ' + (e?.message || '读取失败')
+      issues.push(msg)
+      if (Array.isArray(issuesOut)) issuesOut.push(msg)
     }
   }
   if (detectedDate) {
@@ -1345,13 +1383,20 @@ async function ingest(
       if (!p.sourceFolder && detectedFolder) p.sourceFolder = detectedFolder
       p.lastProjectFileName = latest.file.name
     }
-    return projects.length > 1
-      ? '检测到 ' + projects.length + ' 个工程文件，已自动恢复最新工程（' + latest.file.name + '）' + (resMsg ? ' · ' + resMsg : '')
-      : '已自动识别文件夹内工程（' + latest.file.name + '）' + (resMsg ? ' · ' + resMsg : '')
+    if (issues.length) showImportIssuesDialog(issues, addedToPanel)
+    return (
+      (projects.length > 1
+        ? '检测到 ' + projects.length + ' 个工程文件，已自动恢复最新工程（' + latest.file.name + '）' + (resMsg ? ' · ' + resMsg : '')
+        : '已自动识别文件夹内工程（' + latest.file.name + '）' + (resMsg ? ' · ' + resMsg : '')) +
+      (issues.length ? ' · ' + issues.length + ' 张未读入' : '')
+    )
   }
   if (pendingProjectData && inputs.length) {
-    return await restore(pendingProjectData)
+    const rMsg = await restore(pendingProjectData)
+    if (issues.length) showImportIssuesDialog(issues, addedToPanel)
+    return rMsg
   }
+  if (issues.length) showImportIssuesDialog(issues, addedToPanel)
   return (
     (createNewPanel ? '已新建「' + s.name + '」并导入 ' : '新增 ') +
     addedToPanel +
@@ -2043,11 +2088,14 @@ function runMultiBandCheck() {
 
 function runDraftAnalysis({ keepBox = false, keepExclusions = false } = {}) {
   const { eclData, mergeData, leveling, membraneIndex, intervalIndex } = draft
+  const isLC = !!(draft.f && isLoadingControlName(nameOf(draft.f)))
   const res = analyzePair(eclData, mergeData, {
     leveling,
     membraneIndex,
     intervalIndex,
     exclusions: keepExclusions ? draft.exclusions : undefined,
+    isLoadingControl: isLC,
+    expectedLanes: s.laneCountLocked ? s.count : 0,
   })
   draft.analysis = res
   draft.membraneIndex = res.membraneIndex
@@ -7665,8 +7713,9 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
   const measureFile = async (f) => {
     if (!f) return null
     try {
+      const fIsLC = isLCFile(f)
       if (curDraft && curDraft.f && curDraft.f.id === f.id && curDraft.eclData && curDraft.box) {
-        const r = analyzeEclSampleLanes(curDraft.eclData, curDraft.box, curDraft.leveling)
+        const r = analyzeEclSampleLanes(curDraft.eclData, curDraft.box, curDraft.leveling, { isLoadingControl: fIsLC })
         return { ...r, fileId: f.id, label: labelOf(f) }
       }
       const eclImg = await load(f)
@@ -7676,8 +7725,8 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
       if (mFile) {
         const mImg = await load(mFile)
         if (mImg && mImg.pixels) {
-          // Strictly use Merge-guided Marker-excluded sample box so Marker lanes are NEVER counted
-          const det = analyzePair(eclImg, mImg)
+          // Strictly use Merge-guided ECL-first sample box so faint/missed Markers are NEVER counted
+          const det = analyzePair(eclImg, mImg, { isLoadingControl: fIsLC })
           const b = det && (det.box || det.crop)
           if (b && b.w >= 40) candBox = b
         }
@@ -7690,7 +7739,7 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
           return null
         }
       }
-      const r = analyzeEclSampleLanes(eclImg, candBox, null)
+      const r = analyzeEclSampleLanes(eclImg, candBox, null, { isLoadingControl: fIsLC })
       return { ...r, fileId: f.id, label: labelOf(f) }
     } catch {
       return null
@@ -9399,7 +9448,7 @@ function run(action) {
       selId = s.rows[0]?.id || null
       draft = null
       quantRowId = s.rows[0]?.id || null
-      if (!s.rows.length && mode > 1) mode = 0
+      mode = 0
       render()
     }
     return
@@ -9492,6 +9541,7 @@ function run(action) {
     syncActivePanel()
     selId = s.rows[0]?.id || null
     draft = null
+    mode = 0
     if ($('dialog').open) $('dialog').close()
     saveAutosave()
     render()
@@ -9724,6 +9774,17 @@ function run(action) {
       }
     }
     toast('已清空当前表单（点「保存实验详情」生效，或点「取消」放弃）')
+    return
+  }
+  if (a === 'copyimportissues') {
+    const txt = lastImportIssues.join('\n')
+    if (!txt) return
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(txt).then(
+        () => toast('已复制 ' + lastImportIssues.length + ' 条未导入文件记录'),
+        () => toast('复制失败，请手动选中复制'),
+      )
+    }
     return
   }
   if (a === 'copylabnotes') {
