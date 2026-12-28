@@ -1,0 +1,1808 @@
+// Merge-guided membrane segmentation, physics-based Merge-vs-ECL Marker detection,
+// ECL signal localization, and full-resolution safety verification.
+// Pure geometry and intensity analysis — never alters or synthesizes experimental pixels.
+
+import { clip } from './core.js'
+import { isLeveled, resampleLeveled, cropLeveledPixels, forwardPoint } from './geometry.js'
+
+export function downsampleGray(img, maxDim = 320) {
+  const { w, h, pixels } = img
+  const scale = Math.min(1, maxDim / Math.max(w, h))
+  const dw = Math.max(2, Math.round(w * scale))
+  const dh = Math.max(2, Math.round(h * scale))
+  const out = new Uint8Array(dw * dh)
+  const sx = w / dw
+  const sy = h / dh
+  for (let y = 0; y < dh; y++) {
+    const y0 = Math.floor(y * sy)
+    const y1 = Math.min(h, Math.max(y0 + 1, Math.ceil((y + 1) * sy)))
+    for (let x = 0; x < dw; x++) {
+      const x0 = Math.floor(x * sx)
+      const x1 = Math.min(w, Math.max(x0 + 1, Math.ceil((x + 1) * sx)))
+      let sum = 0
+      let cnt = 0
+      for (let yy = y0; yy < y1; yy++) {
+        const off = yy * w
+        for (let xx = x0; xx < x1; xx++) {
+          sum += pixels[off + xx]
+          cnt++
+        }
+      }
+      out[y * dw + x] = Math.round(sum / cnt)
+    }
+  }
+  return { w: dw, h: dh, pixels: out, scaleX: sx, scaleY: sy }
+}
+
+export function otsuThreshold(pixels) {
+  const hist = new Uint32Array(256)
+  for (let i = 0; i < pixels.length; i++) hist[pixels[i]]++
+  const total = pixels.length
+  let sumAll = 0
+  for (let i = 0; i < 256; i++) sumAll += i * hist[i]
+  let sumB = 0
+  let wB = 0
+  let bestT = 128
+  let bestVar = -1
+  let bestMu0 = 0
+  let bestMu1 = 0
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]
+    if (!wB) continue
+    const wF = total - wB
+    if (!wF) break
+    sumB += t * hist[t]
+    const mu0 = sumB / wB
+    const mu1 = (sumAll - sumB) / wF
+    const diff = mu0 - mu1
+    const v = wB * wF * diff * diff
+    if (v > bestVar) {
+      bestVar = v
+      bestT = t
+      bestMu0 = mu0
+      bestMu1 = mu1
+    }
+  }
+  return { threshold: bestT, bgMean: bestMu0, fgMean: bestMu1, contrast: bestMu1 - bestMu0 }
+}
+
+function morphDilate(mask, w, h, r) {
+  const tmp = new Uint8Array(w * h)
+  const out = new Uint8Array(w * h)
+  for (let y = 0; y < h; y++) {
+    const off = y * w
+    for (let x = 0; x < w; x++) {
+      let on = 0
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(w - 1, x + r)
+      for (let xx = x0; xx <= x1; xx++) {
+        if (mask[off + xx]) {
+          on = 1
+          break
+        }
+      }
+      tmp[off + x] = on
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r)
+    const y1 = Math.min(h - 1, y + r)
+    for (let x = 0; x < w; x++) {
+      let on = 0
+      for (let yy = y0; yy <= y1; yy++) {
+        if (tmp[yy * w + x]) {
+          on = 1
+          break
+        }
+      }
+      out[y * w + x] = on
+    }
+  }
+  return out
+}
+
+function morphErode(mask, w, h, r) {
+  const tmp = new Uint8Array(w * h)
+  const out = new Uint8Array(w * h)
+  for (let y = 0; y < h; y++) {
+    const off = y * w
+    for (let x = 0; x < w; x++) {
+      let on = 1
+      const x0 = Math.max(0, x - r)
+      const x1 = Math.min(w - 1, x + r)
+      for (let xx = x0; xx <= x1; xx++) {
+        if (!mask[off + xx]) {
+          on = 0
+          break
+        }
+      }
+      tmp[off + x] = on
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - r)
+    const y1 = Math.min(h - 1, y + r)
+    for (let x = 0; x < w; x++) {
+      let on = 1
+      for (let yy = y0; yy <= y1; yy++) {
+        if (!tmp[yy * w + x]) {
+          on = 0
+          break
+        }
+      }
+      out[y * w + x] = on
+    }
+  }
+  return out
+}
+
+function fillInteriorHoles(compMask, w, h) {
+  const bg = new Uint8Array(w * h)
+  const stack = []
+  for (let x = 0; x < w; x++) {
+    if (!compMask[x]) {
+      bg[x] = 1
+      stack.push(x)
+    }
+    const b = (h - 1) * w + x
+    if (!compMask[b]) {
+      bg[b] = 1
+      stack.push(b)
+    }
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const l = y * w
+    const r = l + w - 1
+    if (!compMask[l]) {
+      bg[l] = 1
+      stack.push(l)
+    }
+    if (!compMask[r]) {
+      bg[r] = 1
+      stack.push(r)
+    }
+  }
+  while (stack.length) {
+    const idx = stack.pop()
+    const x = idx % w
+    const y = (idx - x) / w
+    if (x > 0 && !compMask[idx - 1] && !bg[idx - 1]) {
+      bg[idx - 1] = 1
+      stack.push(idx - 1)
+    }
+    if (x < w - 1 && !compMask[idx + 1] && !bg[idx + 1]) {
+      bg[idx + 1] = 1
+      stack.push(idx + 1)
+    }
+    if (y > 0 && !compMask[idx - w] && !bg[idx - w]) {
+      bg[idx - w] = 1
+      stack.push(idx - w)
+    }
+    if (y < h - 1 && !compMask[idx + w] && !bg[idx + w]) {
+      bg[idx + w] = 1
+      stack.push(idx + w)
+    }
+  }
+  const filled = new Uint8Array(w * h)
+  for (let i = 0; i < w * h; i++) filled[i] = bg[i] ? 0 : 1
+  return filled
+}
+
+function percentileFromSorted(arr, p) {
+  if (!arr.length) return 0
+  const idx = Math.max(0, Math.min(arr.length - 1, Math.floor((arr.length - 1) * p)))
+  return arr[idx]
+}
+
+function refineVerticalEdge(pixels, w, h, x, yEst, threshold, direction, searchR) {
+  const yStart = Math.max(0, Math.min(h - 1, Math.round(yEst)))
+  const y0 = Math.max(0, yStart - searchR)
+  const y1 = Math.min(h - 1, yStart + searchR)
+  if (direction === 'top') {
+    for (let y = y0; y <= y1; y++) {
+      if (pixels[y * w + x] >= threshold) return y
+    }
+  } else {
+    for (let y = y1; y >= y0; y--) {
+      if (pixels[y * w + x] >= threshold) return y
+    }
+  }
+  return yStart
+}
+
+// Segment bright membrane(s) on dark background in Merge image.
+export function segmentMembranes(mergeImg) {
+  const ds = downsampleGray(mergeImg, 320)
+  const { w: dw, h: dh, pixels: dp, scaleX, scaleY } = ds
+  const otsu = otsuThreshold(dp)
+  if (otsu.contrast < 18) {
+    return {
+      ok: false,
+      reason: 'Merge 图像与背景对比度不足，无法可靠分割膜边界',
+      membranes: [],
+      threshold: otsu.threshold,
+    }
+  }
+  const thresh = Math.round(otsu.bgMean + (otsu.fgMean - otsu.bgMean) * 0.48)
+  const rawMask = new Uint8Array(dw * dh)
+  for (let i = 0; i < dp.length; i++) rawMask[i] = dp[i] >= thresh ? 1 : 0
+
+  const closeR = Math.max(2, Math.round(Math.min(dw, dh) * 0.014))
+  const openR = Math.max(1, Math.round(Math.min(dw, dh) * 0.006))
+  let cleaned = morphErode(morphDilate(rawMask, dw, dh, closeR), dw, dh, closeR)
+  cleaned = morphDilate(morphErode(cleaned, dw, dh, openR), dw, dh, openR)
+
+  const labels = new Int32Array(dw * dh)
+  const comps = []
+  let nextLabel = 1
+  const minArea = Math.max(36, Math.round(dw * dh * 0.025))
+
+  for (let i = 0; i < dw * dh; i++) {
+    if (!cleaned[i] || labels[i]) continue
+    const label = nextLabel++
+    const stack = [i]
+    labels[i] = label
+    const pts = []
+    let minX = dw
+    let maxX = 0
+    let minY = dh
+    let maxY = 0
+    while (stack.length) {
+      const idx = stack.pop()
+      const x = idx % dw
+      const y = (idx - x) / dw
+      pts.push(idx)
+      if (x < minX) minX = x
+      if (x > maxX) maxX = x
+      if (y < minY) minY = y
+      if (y > maxY) maxY = y
+      if (x > 0 && cleaned[idx - 1] && !labels[idx - 1]) {
+        labels[idx - 1] = label
+        stack.push(idx - 1)
+      }
+      if (x < dw - 1 && cleaned[idx + 1] && !labels[idx + 1]) {
+        labels[idx + 1] = label
+        stack.push(idx + 1)
+      }
+      if (y > 0 && cleaned[idx - dw] && !labels[idx - dw]) {
+        labels[idx - dw] = label
+        stack.push(idx - dw)
+      }
+      if (y < dh - 1 && cleaned[idx + dw] && !labels[idx + dw]) {
+        labels[idx + dw] = label
+        stack.push(idx + dw)
+      }
+    }
+    if (pts.length < minArea) continue
+    const compMask = new Uint8Array(dw * dh)
+    for (const idx of pts) compMask[idx] = 1
+    const filled = fillInteriorHoles(compMask, dw, dh)
+    comps.push({ label, filled, minX, maxX, minY, maxY })
+  }
+
+  if (!comps.length) {
+    return {
+      ok: false,
+      reason: '未在 Merge 图中检测到有效膜区域',
+      membranes: [],
+      threshold: thresh,
+    }
+  }
+
+  const membranes = comps.map((c, idx) => {
+    const mask = c.filled
+    let area = 0
+    let sx = 0
+    let sy = 0
+    const interiorVals = []
+    for (let y = c.minY; y <= c.maxY; y++) {
+      const off = y * dw
+      for (let x = c.minX; x <= c.maxX; x++) {
+        if (!mask[off + x]) continue
+        area++
+        sx += x
+        sy += y
+        if ((x + y) % 2 === 0) interiorVals.push(dp[off + x])
+      }
+    }
+    const cx = sx / area
+    const cy = sy / area
+    interiorVals.sort((a, b) => a - b)
+    const memBg = percentileFromSorted(interiorVals, 0.78)
+
+    const topPts = []
+    const botPts = []
+    const topCol = new Int32Array(dw).fill(-1)
+    const botCol = new Int32Array(dw).fill(-1)
+    for (let x = c.minX; x <= c.maxX; x++) {
+      let ty = -1
+      let by = -1
+      for (let y = c.minY; y <= c.maxY; y++) {
+        if (mask[y * dw + x]) {
+          if (ty < 0) ty = y
+          by = y
+        }
+      }
+      topCol[x] = ty
+      botCol[x] = by
+    }
+    const spanX = c.maxX - c.minX
+    const trimL = Math.round(c.minX + spanX * 0.15)
+    const trimR = Math.round(c.maxX - spanX * 0.15)
+    for (let x = trimL; x <= trimR; x++) {
+      if (topCol[x] >= 0) topPts.push([x * scaleX, topCol[x] * scaleY])
+      if (botCol[x] >= 0) botPts.push([x * scaleX, botCol[x] * scaleY])
+    }
+    const fitSlope = (arr) => {
+      if (arr.length < 6) return 0
+      let mx = 0
+      let my = 0
+      for (const [x, y] of arr) {
+        mx += x
+        my += y
+      }
+      mx /= arr.length
+      my /= arr.length
+      let num = 0
+      let den = 0
+      for (const [x, y] of arr) {
+        num += (x - mx) * (y - my)
+        den += (x - mx) * (x - mx)
+      }
+      return den > 1e-6 ? num / den : 0
+    }
+    const slope = (fitSlope(topPts) + fitSlope(botPts)) / 2
+    const tiltDeg = Math.round(((Math.atan(slope) * 180) / Math.PI) * 100) / 100
+
+    const x0Full = Math.max(0, Math.round(c.minX * scaleX))
+    const x1Full = Math.min(mergeImg.w - 1, Math.round((c.maxX + 1) * scaleX) - 1)
+    const y0Full = Math.max(0, Math.round(c.minY * scaleY))
+    const y1Full = Math.min(mergeImg.h - 1, Math.round((c.maxY + 1) * scaleY) - 1)
+    const searchR = Math.max(4, Math.ceil(scaleY * 2.5))
+    const contourStep = Math.max(1, Math.round((x1Full - x0Full) / 160))
+    const topContour = []
+    const botContour = []
+    for (let fx = x0Full; fx <= x1Full; fx += contourStep) {
+      const dx = Math.max(c.minX, Math.min(c.maxX, Math.floor(fx / scaleX)))
+      if (topCol[dx] < 0) continue
+      const ty = refineVerticalEdge(
+        mergeImg.pixels,
+        mergeImg.w,
+        mergeImg.h,
+        fx,
+        topCol[dx] * scaleY,
+        thresh,
+        'top',
+        searchR,
+      )
+      const by = refineVerticalEdge(
+        mergeImg.pixels,
+        mergeImg.w,
+        mergeImg.h,
+        fx,
+        (botCol[dx] + 1) * scaleY - 1,
+        thresh,
+        'bottom',
+        searchR,
+      )
+      if (by - ty >= 6) {
+        topContour.push({ x: fx, y: ty })
+        botContour.push({ x: fx, y: by })
+      }
+    }
+
+    const outline = [...topContour, ...botContour.slice().reverse()]
+    return {
+      id: 'mem-' + (idx + 1),
+      bbox: { x: x0Full, y: y0Full, w: x1Full - x0Full + 1, h: y1Full - y0Full + 1 },
+      areaRatio: area / (dw * dh),
+      centroid: { x: cx * scaleX, y: cy * scaleY },
+      tiltDeg,
+      tiltWarning: Math.abs(tiltDeg) > 1.2,
+      memBg,
+      threshold: thresh,
+      topContour,
+      botContour,
+      outline,
+      mask,
+      maskW: dw,
+      maskH: dh,
+      scaleX,
+      scaleY,
+    }
+  })
+
+  const imgCx = mergeImg.w / 2
+  const imgCy = mergeImg.h / 2
+  membranes.sort((a, b) => {
+    const diff = b.areaRatio - a.areaRatio
+    if (Math.abs(diff) > 0.04) return diff
+    const da = Math.hypot(a.centroid.x - imgCx, a.centroid.y - imgCy)
+    const db = Math.hypot(b.centroid.x - imgCx, b.centroid.y - imgCy)
+    return da - db
+  })
+
+  return { ok: true, reason: '', membranes, threshold: thresh }
+}
+
+export function membraneVerticalSpanAtX(membrane, x) {
+  const dx = Math.floor(x / membrane.scaleX)
+  if (dx < 0 || dx >= membrane.maskW) return null
+  const { mask, maskW, maskH, scaleY } = membrane
+  let top = -1
+  let bot = -1
+  for (let y = 0; y < maskH; y++) {
+    if (mask[y * maskW + dx]) {
+      if (top < 0) top = y
+      bot = y
+    }
+  }
+  if (top < 0 || bot <= top) return null
+  return { top: Math.round(top * scaleY), bot: Math.round((bot + 1) * scaleY) - 1 }
+}
+
+export function isPointInMembrane(x, y, membrane, marginPx = 2) {
+  const { mask, maskW, maskH, scaleX, scaleY } = membrane
+  const mx = Math.max(0, Math.round(marginPx / scaleX))
+  const my = Math.max(0, Math.round(marginPx / scaleY))
+  const dx = Math.floor(x / scaleX)
+  const dy = Math.floor(y / scaleY)
+  if (dx < mx || dy < my || dx >= maskW - mx || dy >= maskH - my) return false
+  if (!mask[dy * maskW + dx]) return false
+  if (mx > 0 && (!mask[dy * maskW + (dx - mx)] || !mask[dy * maskW + (dx + mx)])) return false
+  if (my > 0 && (!mask[(dy - my) * maskW + dx] || !mask[(dy + my) * maskW + dx])) return false
+  return true
+}
+
+// Physics-based Marker & non-sample (pen/edge) column detection inside the membrane.
+// Prestained Marker bands & pen marks are dark on Merge and absent on ECL,
+// whereas sample chemiluminescent bands are dark on BOTH Merge and ECL.
+// Works reliably on full membranes AND thin cut strips (even with only 1-2 Marker bands left).
+export function detectMarkerColumns(mergeImg, eclImg, membrane) {
+  const { w, pixels: mp } = mergeImg
+  const ep = eclImg ? eclImg.pixels : null
+  const { bbox, memBg } = membrane
+  const stepX = Math.max(1, Math.round(bbox.w / 240))
+  const stepY = Math.max(1, Math.round(bbox.h / 200))
+
+  // Estimate ECL background inside membrane
+  let eclBg = 240
+  if (ep) {
+    const sample = []
+    for (let y = bbox.y; y < bbox.y + bbox.h; y += Math.max(2, stepY * 3)) {
+      for (let x = bbox.x; x < bbox.x + bbox.w; x += Math.max(2, stepX * 3)) {
+        if (isPointInMembrane(x, y, membrane, 4)) sample.push(ep[y * w + x])
+      }
+    }
+    sample.sort((a, b) => a - b)
+    if (sample.length) eclBg = percentileFromSorted(sample, 0.85)
+  }
+
+  const mDarkCut = Math.max(22, Math.min(48, (memBg - membrane.threshold) * 0.36))
+  const diffCut = 15
+  const colHits = []
+
+  for (let x = bbox.x + 2; x < bbox.x + bbox.w - 2; x += stepX) {
+    const span = membraneVerticalSpanAtX(membrane, x)
+    if (!span || span.bot - span.top < 20) continue
+    const yMargin = Math.max(5, Math.round((span.bot - span.top) * 0.05))
+    const yTop = span.top + yMargin
+    const yBot = span.bot - yMargin
+    if (yBot - yTop < 12) continue
+
+    let totalRows = 0
+    let mergeOnlyRows = 0
+    let inBand = false
+    let runStart = 0
+    let runPeak = 0
+    const bands = []
+
+    for (let y = yTop; y <= yBot; y += stepY) {
+      totalRows++
+      const mVal = (mp[y * w + x - 1] + mp[y * w + x] + mp[y * w + x + 1]) / 3
+      const mDark = Math.max(0, memBg - mVal)
+      const eDark = ep ? Math.max(0, eclBg - ep[y * w + x]) : 0
+      const mergeOnly = ep ? mDark >= mDarkCut && mDark - eDark >= diffCut : mDark >= mDarkCut
+
+      if (mergeOnly) {
+        mergeOnlyRows++
+        if (!inBand) {
+          inBand = true
+          runStart = y
+          runPeak = mDark
+        } else if (mDark > runPeak) {
+          runPeak = mDark
+        }
+      } else if (inBand) {
+        bands.push({ x, y: Math.round((runStart + y) / 2), strength: runPeak })
+        inBand = false
+      }
+    }
+    if (inBand) bands.push({ x, y: Math.round((runStart + yBot) / 2), strength: runPeak })
+
+    const ratio = mergeOnlyRows / Math.max(1, totalRows)
+    const relX = (x - bbox.x) / bbox.w
+    const isNearEdge = relX < 0.2 || relX > 0.8
+
+    // Merge close band detections vertically
+    const minSep = Math.max(6, Math.round((yBot - yTop) * 0.04))
+    const mergedBands = []
+    for (const b of bands) {
+      const prev = mergedBands[mergedBands.length - 1]
+      if (prev && b.y - prev.y < minSep) {
+        if (b.strength > prev.strength) mergedBands[mergedBands.length - 1] = b
+      } else {
+        mergedBands.push(b)
+      }
+    }
+
+    // Trigger condition:
+    // - Near left/right edge (within 20%): >= 10% Merge-only dark pixels (catches thin cut strips with 1-2 bands & pen marks!)
+    // - Interior (middle Marker): >= 8% Merge-only dark pixels AND >= 2 bands, or >= 12% Merge-only dark pixels.
+    const isMarkerCol = isNearEdge
+      ? ratio >= 0.1 || mergedBands.length >= 2
+      : (ratio >= 0.08 && mergedBands.length >= 2) || ratio >= 0.14
+
+    if (isMarkerCol) {
+      colHits.push({ x, bands: mergedBands, ratio })
+    }
+  }
+
+  if (!colHits.length) return []
+
+  // Group adjacent hit columns into contiguous exclusion zones
+  const maxGap = Math.max(stepX * 3, Math.round(bbox.w * 0.024))
+  const clusters = []
+  let cur = null
+  for (const col of colHits) {
+    if (!cur || col.x - cur.x2 > maxGap) {
+      cur = { x1: col.x, x2: col.x, cols: [col] }
+      clusters.push(cur)
+    } else {
+      cur.x2 = col.x
+      cur.cols.push(col)
+    }
+  }
+
+  const pad = Math.max(4, Math.round(bbox.w * 0.01))
+  const rawZones = []
+  for (const cl of clusters) {
+    const rawW = cl.x2 - cl.x1 + stepX
+    // Reject single-pixel specks and impossibly wide smudges (> 24% of membrane width)
+    if (rawW > bbox.w * 0.24) continue
+    if (cl.cols.length < 2 && rawW < Math.max(5, bbox.w * 0.009)) continue
+    const center = (cl.x1 + cl.x2) / 2
+    const rel = (center - bbox.x) / bbox.w
+    const side = rel < 0.24 ? 'left' : rel > 0.76 ? 'right' : 'middle'
+    let x1 = Math.max(bbox.x, cl.x1 - pad)
+    let x2 = Math.min(bbox.x + bbox.w, cl.x2 + stepX + pad)
+    // CRITICAL: Any left/right Marker near the membrane edge MUST swallow the outer margin
+    // (including handwritten pen marks) so no tiny sliver is left on the outside of the Marker!
+    if (side === 'left' && x1 - bbox.x < bbox.w * 0.18) x1 = bbox.x
+    if (side === 'right' && bbox.x + bbox.w - x2 < bbox.w * 0.18) x2 = bbox.x + bbox.w
+
+    const midCol = cl.cols[Math.floor(cl.cols.length / 2)]
+    rawZones.push({
+      x1: Math.round(x1),
+      x2: Math.round(x2),
+      side,
+      source: 'auto',
+      bands: midCol.bands.map((b) => ({ x: Math.round(center), y: b.y })),
+    })
+  }
+
+  // Merge overlapping/adjacent zones (e.g. pen mark + left Marker merged into one clean left exclusion)
+  rawZones.sort((a, b) => a.x1 - b.x1)
+  const zones = []
+  for (const z of rawZones) {
+    const prev = zones[zones.length - 1]
+    if (prev && z.x1 <= prev.x2 + Math.round(bbox.w * 0.015)) {
+      prev.x2 = Math.max(prev.x2, z.x2)
+      if (z.bands.length > prev.bands.length) prev.bands = z.bands
+    } else {
+      zones.push({ ...z, id: 'ex-' + (zones.length + 1) })
+    }
+  }
+  return zones
+}
+
+// Compute contiguous valid sample intervals inside membrane, split by Marker exclusion zones.
+// Never bridges across a middle Marker zone!
+export function computeValidIntervals(membrane, exclusions = []) {
+  const { bbox } = membrane
+  const edgeMargin = Math.max(3, Math.round(bbox.w * 0.008))
+  const minH = bbox.h * 0.45
+  let memL = bbox.x + edgeMargin
+  let memR = bbox.x + bbox.w - edgeMargin
+  for (let x = bbox.x; x < bbox.x + bbox.w; x++) {
+    const sp = membraneVerticalSpanAtX(membrane, x)
+    if (sp && sp.bot - sp.top >= minH) {
+      memL = x + edgeMargin
+      break
+    }
+  }
+  for (let x = bbox.x + bbox.w - 1; x >= bbox.x; x--) {
+    const sp = membraneVerticalSpanAtX(membrane, x)
+    if (sp && sp.bot - sp.top >= minH) {
+      memR = x - edgeMargin
+      break
+    }
+  }
+  if (memR - memL < 16) return []
+
+  const sortedEx = (exclusions || [])
+    .filter((e) => Number.isFinite(e.x1) && Number.isFinite(e.x2) && e.x2 > e.x1)
+    .map((e) => ({ x1: Math.max(memL, e.x1), x2: Math.min(memR, e.x2) }))
+    .filter((e) => e.x2 > e.x1)
+    .sort((a, b) => a.x1 - b.x1)
+
+  const mergedEx = []
+  for (const e of sortedEx) {
+    const prev = mergedEx[mergedEx.length - 1]
+    if (prev && e.x1 <= prev.x2) prev.x2 = Math.max(prev.x2, e.x2)
+    else mergedEx.push({ ...e })
+  }
+
+  const rawIntervals = []
+  let cursor = memL
+  for (const e of mergedEx) {
+    if (e.x1 - cursor >= 20) {
+      rawIntervals.push({ x1: Math.round(cursor), x2: Math.round(e.x1) })
+    }
+    cursor = Math.max(cursor, e.x2)
+  }
+  if (memR - cursor >= 20) {
+    rawIntervals.push({ x1: Math.round(cursor), x2: Math.round(memR) })
+  }
+
+  // Filter out narrow edge slivers (< 15% of membrane width) when real wide sample intervals exist.
+  const wide = rawIntervals.filter((iv) => iv.x2 - iv.x1 >= bbox.w * 0.15)
+  const chosen = wide.length ? wide : rawIntervals
+  return chosen.map((iv, idx) => ({ id: 'iv-' + (idx + 1), ...iv }))
+}
+
+export function safeVerticalBounds(membrane, x1, x2, marginPx = 4) {
+  let maxTop = 0
+  let minBot = Infinity
+  const step = Math.max(1, Math.round((x2 - x1) / 80))
+  let validCols = 0
+  for (let x = x1; x <= x2; x += step) {
+    const sp = membraneVerticalSpanAtX(membrane, x)
+    if (!sp) return null
+    if (sp.top > maxTop) maxTop = sp.top
+    if (sp.bot < minBot) minBot = sp.bot
+    validCols++
+  }
+  if (!validCols || minBot - maxTop <= marginPx * 2 + 8) return null
+  return { top: Math.round(maxTop + marginPx), bot: Math.round(minBot - marginPx) }
+}
+
+export function verifyCropBox(box, imgW, imgH, membrane = null, exclusions = []) {
+  const reasons = []
+  if (!box || box.w < 2 || box.h < 2) {
+    return { valid: false, outsideMembraneRatio: 1, overlappingExclusions: [], reasons: ['选区尺寸无效'] }
+  }
+  if (box.x < 0 || box.y < 0 || box.x + box.w > imgW || box.y + box.h > imgH) {
+    reasons.push('选区超出图像画幅范围')
+  }
+  let outsideMembraneRatio = 0
+  if (membrane) {
+    const nx = Math.min(48, Math.max(12, Math.round(box.w / 10)))
+    const ny = Math.min(24, Math.max(8, Math.round(box.h / 6)))
+    let outside = 0
+    let total = 0
+    for (let iy = 0; iy <= ny; iy++) {
+      const y = box.y + (box.h * iy) / ny
+      for (let ix = 0; ix <= nx; ix++) {
+        const x = box.x + (box.w * ix) / nx
+        total++
+        if (!isPointInMembrane(x, y, membrane, 1)) outside++
+      }
+    }
+    outsideMembraneRatio = outside / total
+    if (outsideMembraneRatio > 0.005) {
+      reasons.push('选区越过真实膜边界（约 ' + Math.round(outsideMembraneRatio * 100) + '% 位于膜外）')
+    }
+  }
+  const overlappingExclusions = []
+  for (const ex of exclusions || []) {
+    if (box.x < ex.x2 && box.x + box.w > ex.x1) {
+      overlappingExclusions.push(ex)
+    }
+  }
+  if (overlappingExclusions.length) {
+    reasons.push('选区与 Marker 禁选区重叠')
+  }
+  return {
+    valid: reasons.length === 0,
+    outsideMembraneRatio,
+    overlappingExclusions,
+    reasons,
+  }
+}
+
+// Detect ECL target band strictly inside valid sample interval [sx1, sx2] x [safeTop, safeBot].
+// Uses per-column local background baseline so diffuse ECL smudges do not bloat vertical height.
+function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot) {
+  const { w, pixels: p } = eclImg
+  const sw = sx2 - sx1
+  const sh = safeBot - safeTop
+  if (sw < 16 || sh < 12) return null
+
+  const stepX = Math.max(1, Math.round(sw / 160))
+  const stepY = Math.max(1, Math.round(sh / 100))
+
+  // Compute per-column local background (85th percentile along y) to reject diffuse horizontal/vertical smudges
+  const colXs = []
+  for (let x = sx1; x <= sx2; x += stepX) colXs.push(x)
+  const colBg = new Float32Array(colXs.length)
+  const allDiffs = []
+
+  for (let ci = 0; ci < colXs.length; ci++) {
+    const x = colXs[ci]
+    const vals = []
+    for (let y = safeTop; y <= safeBot; y += stepY) vals.push(p[y * w + x])
+    vals.sort((a, b) => a - b)
+    const bg = percentileFromSorted(vals, 0.85)
+    colBg[ci] = bg
+    const med = percentileFromSorted(vals, 0.5)
+    for (let k = 0; k < vals.length; k += 2) allDiffs.push(Math.abs(vals[k] - med))
+  }
+  allDiffs.sort((a, b) => a - b)
+  const mad = Math.max(1.5, percentileFromSorted(allDiffs, 0.5))
+  const darkCut = Math.max(12, mad * 4.5)
+
+  // Compute per-row band signal using horizontally smoothed darkness above each column's local background
+  const rowScore = new Float32Array(sh + 1)
+  for (let y = safeTop; y <= safeBot; y++) {
+    const off = y * w
+    let sum = 0
+    for (let ci = 1; ci < colXs.length - 1; ci++) {
+      const x = colXs[ci]
+      const avg = (p[off + x - 1] + p[off + x] + p[off + x + 1]) / 3
+      const d = colBg[ci] - avg
+      if (d > darkCut) sum += d
+    }
+    rowScore[y - safeTop] = sum
+  }
+
+  // Smooth vertically over 3px
+  let bestY = safeTop + Math.floor(sh / 2)
+  let bestVal = 0
+  for (let i = 0; i < rowScore.length; i++) {
+    const v =
+      ((rowScore[Math.max(0, i - 1)] || 0) +
+        rowScore[i] +
+        (rowScore[Math.min(rowScore.length - 1, i + 1)] || 0)) /
+      3
+    if (v > bestVal) {
+      bestVal = v
+      bestY = safeTop + i
+    }
+  }
+
+  const minRequiredScore = Math.max(30, colXs.length * 0.03 * darkCut)
+  if (bestVal < minRequiredScore) return null
+
+  // Expand vertically from bestY while signal stays above 20% of peak (tight band hug, resists smudge)
+  const threshRow = bestVal * 0.2
+  let sigTop = bestY
+  let sigBot = bestY
+  while (sigTop > safeTop && rowScore[sigTop - 1 - safeTop] >= threshRow) sigTop--
+  while (sigBot < safeBot && rowScore[sigBot + 1 - safeTop] >= threshRow) sigBot++
+
+  const bandH = Math.max(6, sigBot - sigTop + 1)
+  const padY = Math.max(14, Math.min(Math.round(bandH * 0.85), Math.min(48, Math.round(sh * 0.22))))
+  const cropTop = Math.max(safeTop, sigTop - padY)
+  const cropBot = Math.min(safeBot, sigBot + padY)
+  const cropH = cropBot - cropTop + 1
+  if (cropH < 8) return null
+
+  // Count visible dark peaks & record peak centers inside [sx1, sx2]
+  let peaks = 0
+  let inPeak = false
+  let peakStartX = 0
+  let lastPeakX = -999
+  const peakCenters = []
+  const minPeakGap = Math.max(6, Math.round(sw * 0.02))
+  for (let ci = 0; ci < colXs.length; ci++) {
+    const x = colXs[ci]
+    let darkRows = 0
+    for (let y = sigTop; y <= sigBot; y++) {
+      if (colBg[ci] - p[y * w + x] > darkCut) darkRows++
+    }
+    if (darkRows >= Math.max(2, Math.round(bandH * 0.35))) {
+      if (!inPeak && x - lastPeakX > minPeakGap) {
+        peaks++
+        peakStartX = x
+        lastPeakX = x
+      }
+      inPeak = true
+    } else {
+      if (inPeak) {
+        peakCenters.push(Math.round((peakStartX + colXs[Math.max(0, ci - 1)]) / 2))
+      }
+      inPeak = false
+    }
+  }
+  if (inPeak) peakCenters.push(Math.round((peakStartX + colXs[colXs.length - 1]) / 2))
+
+  // Estimate total lane count across full marker-to-marker span [sx1, sx2] using inter-band pitch
+  // so blank/KO/IgG-control lanes are preserved instead of undercounted.
+  let estimatedLanes = peaks
+  if (peakCenters.length >= 2) {
+    const diffs = []
+    for (let i = 1; i < peakCenters.length; i++) {
+      const d = peakCenters[i] - peakCenters[i - 1]
+      if (d >= 14) diffs.push(d)
+    }
+    if (diffs.length) {
+      diffs.sort((a, b) => a - b)
+      const baseGap = diffs[0]
+      const normalGaps = diffs.filter((d) => d <= baseGap * 1.65)
+      const pitch = normalGaps[Math.floor(normalGaps.length / 2)]
+      if (pitch >= 14) {
+        const est = Math.round(sw / pitch)
+        if (est >= peaks && est <= 24) estimatedLanes = est
+      }
+    }
+  }
+
+  // Keep full valid sample interval [sx1, sx2] horizontally so weak/empty outer lanes are preserved.
+  const box = clip({ x: sx1, y: cropTop, w: sx2 - sx1, h: cropH }, eclImg.w, eclImg.h)
+  return {
+    box,
+    detectedPeaks: peaks,
+    estimatedLanes,
+    peakScore: bestVal * Math.sqrt(sw),
+    bandSpanY: [sigTop, sigBot],
+  }
+}
+
+export function analyzePair(eclImg, mergeImg, opts = {}) {
+  const baseResult = {
+    ok: false,
+    status: 'manual_required',
+    box: null,
+    boxSource: 'manual',
+    membranes: [],
+    membraneIndex: 0,
+    exclusions: [],
+    intervals: [],
+    intervalIndex: 0,
+    detectedPeaks: 0,
+    estimatedLanes: 0,
+    tiltDeg: 0,
+    tiltWarning: false,
+    multiMembrane: false,
+    reasons: [],
+  }
+
+  if (!eclImg) return { ...baseResult, reasons: ['缺少 ECL 发光图'] }
+  if (!mergeImg) {
+    return { ...baseResult, reasons: ['未关联 Merge 对照图，无法识别膜边界与 Marker，请手动框选'] }
+  }
+  if (eclImg.w !== mergeImg.w || eclImg.h !== mergeImg.h) {
+    return { ...baseResult, reasons: ['ECL 与 Merge 图像尺寸不一致，无法自动配准，请手动框选'] }
+  }
+
+  const workEcl = isLeveled(opts.leveling) ? resampleLeveled(eclImg, opts.leveling, 255) : eclImg
+  const workMerge = isLeveled(opts.leveling) ? resampleLeveled(mergeImg, opts.leveling, 0) : mergeImg
+
+  const seg = segmentMembranes(workMerge)
+  if (!seg.ok || !seg.membranes.length) {
+    return { ...baseResult, reasons: [seg.reason || '未识别到有效膜区域，请手动框选'] }
+  }
+
+  const membranes = seg.membranes
+  const membraneIndex = Math.max(0, Math.min(membranes.length - 1, opts.membraneIndex ?? 0))
+  const membrane = membranes[membraneIndex]
+  const multiMembrane = membranes.length > 1
+
+  const exclusions = Array.isArray(opts.exclusions)
+    ? opts.exclusions
+    : detectMarkerColumns(workMerge, workEcl, membrane)
+
+  let intervals = computeValidIntervals(membrane, exclusions)
+  if (opts.sampleBounds && Number.isFinite(opts.sampleBounds.x1) && Number.isFinite(opts.sampleBounds.x2)) {
+    const x1 = Math.max(0, Math.min(workEcl.w - 4, Math.round(opts.sampleBounds.x1)))
+    const x2 = Math.max(x1 + 4, Math.min(workEcl.w, Math.round(opts.sampleBounds.x2)))
+    intervals = [{ id: 'iv-manual', x1, x2 }]
+  }
+
+  const reasons = []
+  if (membrane.tiltWarning) {
+    reasons.push(
+      '检测到膜倾斜约 ' +
+        Math.abs(membrane.tiltDeg).toFixed(1) +
+        '°，建议先使用「两点调平」再识别或框选',
+    )
+  }
+  if (multiMembrane) {
+    reasons.push('检测到 ' + membranes.length + ' 片候选膜区域，请确认所选膜片')
+  }
+
+  if (!intervals.length) {
+    reasons.push('排除 Marker 禁选区后无有效连续样本区间，请调整禁选区或手动框选')
+    return {
+      ...baseResult,
+      membranes,
+      membraneIndex,
+      exclusions,
+      intervals,
+      tiltDeg: membrane.tiltDeg,
+      tiltWarning: membrane.tiltWarning,
+      multiMembrane,
+      reasons,
+    }
+  }
+
+  const evals = intervals.map((iv) => {
+    const vSpan = safeVerticalBounds(membrane, iv.x1, iv.x2, 4)
+    if (!vSpan) return { iv, vSpan: null, det: null }
+    const det = detectEclBandInInterval(workEcl, iv.x1, iv.x2, vSpan.top, vSpan.bot)
+    return { iv, vSpan, det }
+  })
+
+  let intervalIndex = opts.intervalIndex
+  if (intervalIndex === undefined || intervalIndex === null || intervalIndex < 0 || intervalIndex >= intervals.length) {
+    intervalIndex = 0
+    let bestScore = -1
+    evals.forEach((ev, idx) => {
+      const sc = ev.det ? ev.det.peakScore : -1
+      if (sc > bestScore) {
+        bestScore = sc
+        intervalIndex = idx
+      }
+    })
+  }
+
+  const chosen = evals[intervalIndex]
+  if (!chosen.vSpan) {
+    reasons.push('膜倾斜或有效高度不足，无法在膜内安全放置水平选框，请先调平或手动框选')
+    return {
+      ...baseResult,
+      membranes,
+      membraneIndex,
+      exclusions,
+      intervals,
+      intervalIndex,
+      tiltDeg: membrane.tiltDeg,
+      tiltWarning: membrane.tiltWarning,
+      multiMembrane,
+      reasons,
+    }
+  }
+
+  if (!chosen.det) {
+    reasons.push('有效样本区域内未检测到明显发光条带，请手动框选目标区域')
+    return {
+      ...baseResult,
+      membranes,
+      membraneIndex,
+      exclusions,
+      intervals,
+      intervalIndex,
+      tiltDeg: membrane.tiltDeg,
+      tiltWarning: membrane.tiltWarning,
+      multiMembrane,
+      reasons,
+    }
+  }
+
+  const markerEst = estimateLanesFromMarkers(chosen.det.box, exclusions, chosen.det.estimatedLanes, workMerge, null, workEcl)
+  let finalEstimatedLanes = markerEst >= 2 ? markerEst : chosen.det.estimatedLanes
+
+  const check = verifyCropBox(chosen.det.box, workEcl.w, workEcl.h, membrane, exclusions)
+  if (!check.valid) {
+    reasons.push(...check.reasons)
+    reasons.push('自动建议未通过安全核查，已拒绝生成越界大框，请先调平或手动框选')
+    return {
+      ...baseResult,
+      membranes,
+      membraneIndex,
+      exclusions,
+      intervals,
+      intervalIndex,
+      detectedPeaks: chosen.det.detectedPeaks,
+      estimatedLanes: finalEstimatedLanes,
+      markerEstimatedLanes: markerEst,
+      tiltDeg: membrane.tiltDeg,
+      tiltWarning: membrane.tiltWarning,
+      multiMembrane,
+      reasons,
+    }
+  }
+
+  return {
+    ok: true,
+    status: membrane.tiltWarning ? 'auto_tilt_warn' : 'auto_ok',
+    box: chosen.det.box,
+    boxSource: 'auto',
+    membranes,
+    membraneIndex,
+    exclusions,
+    intervals,
+    intervalIndex,
+    detectedPeaks: chosen.det.detectedPeaks,
+    estimatedLanes: finalEstimatedLanes,
+    markerEstimatedLanes: markerEst,
+    tiltDeg: membrane.tiltDeg,
+    tiltWarning: membrane.tiltWarning,
+    multiMembrane,
+    reasons,
+  }
+}
+
+// Measure the TRUE physical Marker ladder band width inside a Merge exclusion zone
+// (ignoring exclusion safety padding and handwritten margin labels such as "ASC" on membrane edges).
+function measureTrueMarkerFromMerge(mergeImg, ex, box, leveling) {
+  if (!mergeImg || !mergeImg.pixels || !ex) return null
+  const x1 = Math.max(0, Math.floor(Math.min(Number(ex.x1) || 0, Number(ex.x2) || 0)))
+  const x2 = Math.min(mergeImg.w, Math.ceil(Math.max(Number(ex.x1) || 0, Number(ex.x2) || 0)))
+  const exW = x2 - x1
+  if (exW < 14) return null
+  // Scan vertically across the membrane body (14%..86% of height) so periodic ladder rungs dominate
+  const y1 = Math.max(0, Math.floor(mergeImg.h * 0.14))
+  const y2 = Math.min(mergeImg.h, Math.ceil(mergeImg.h * 0.86))
+  const scanH = y2 - y1
+  if (scanH < 30) return null
+  const strip = cropLeveledPixels(mergeImg, { x: x1, y: y1, w: exW, h: scanH }, leveling, 255)
+  const stepY = Math.max(1, Math.floor(scanH / 160))
+  const colScore = new Float32Array(exW)
+  for (let cx = 0; cx < exW; cx++) {
+    const colVals = []
+    for (let cy = 0; cy < scanH; cy += stepY) colVals.push(strip[cy * exW + cx])
+    const sorted = colVals.slice().sort((a, b) => a - b)
+    const n = sorted.length
+    const p85 = sorted[Math.min(n - 1, Math.floor(n * 0.85))]
+    const p15 = sorted[Math.floor(n * 0.15)]
+    const contrast = p85 > 95 ? Math.max(0, p85 - p15) : 0
+    if (contrast < 14) {
+      colScore[cx] = 0
+      continue
+    }
+    // Count distinct dark ladder rungs separated by bright membrane gaps along Y
+    // (prestained Marker ladders have 4-10 periodic rungs; Sharpie handwriting is 1-2 dark patches)
+    const darkCut = p85 - Math.max(18, contrast * 0.38)
+    let rungs = 0
+    let inDark = false
+    let brightRun = 2
+    for (let i = 0; i < colVals.length; i++) {
+      if (colVals[i] < darkCut) {
+        if (!inDark && brightRun >= 2) {
+          rungs++
+          inDark = true
+        }
+        brightRun = 0
+      } else {
+        inDark = false
+        brightRun++
+      }
+    }
+    colScore[cx] = contrast * (1 + Math.min(6, rungs) * 0.65)
+  }
+  // Smooth with 5-px box filter to suppress single-pixel noise
+  const smooth = new Float32Array(exW)
+  let globalMax = 0
+  for (let cx = 0; cx < exW; cx++) {
+    let s = 0,
+      c = 0
+    for (let dx = -2; dx <= 2; dx++) {
+      const k = cx + dx
+      if (k >= 0 && k < exW) {
+        s += colScore[k]
+        c++
+      }
+    }
+    smooth[cx] = c ? s / c : 0
+    if (smooth[cx] > globalMax) globalMax = smooth[cx]
+  }
+  if (globalMax < 16) return null
+  // Partition into contiguous horizontal clusters and pick the inner ladder cluster closest to the sample box
+  // (handwriting always sits on the outer membrane edge, while the Marker lane borders the sample lanes)
+  const clusterCut = globalMax * 0.35
+  const clusters = []
+  let start = -1
+  for (let cx = 0; cx <= exW; cx++) {
+    const on = cx < exW && smooth[cx] >= clusterCut
+    if (on && start < 0) start = cx
+    else if (!on && start >= 0) {
+      const end = cx - 1
+      if (end - start + 1 >= 10) {
+        let pIdx = start,
+          pVal = 0
+        for (let k = start; k <= end; k++) {
+          if (smooth[k] > pVal) {
+            pVal = smooth[k]
+            pIdx = k
+          }
+        }
+        clusters.push({ start, end, peakIdx: pIdx, peakVal: pVal })
+      }
+      start = -1
+    }
+  }
+  if (!clusters.length) return null
+  const strong = clusters.filter((cl) => cl.peakVal >= globalMax * 0.55)
+  const pool = strong.length ? strong : clusters
+  const boxCenterX = box.x + box.w / 2
+  const exCenterX = (x1 + x2) / 2
+  let chosen = pool[0]
+  if (exCenterX < boxCenterX) {
+    // Left exclusion: pick the rightmost (closest to sample box) strong cluster
+    chosen = pool[pool.length - 1]
+  } else if (exCenterX > boxCenterX) {
+    // Right exclusion: pick the leftmost (closest to sample box) strong cluster
+    chosen = pool[0]
+  } else {
+    chosen = pool.reduce((a, b) => (b.peakVal > a.peakVal ? b : a), pool[0])
+  }
+  const half = chosen.peakVal * 0.48
+  let left = chosen.peakIdx,
+    right = chosen.peakIdx
+  while (left > chosen.start && smooth[left - 1] >= half) left--
+  while (right < chosen.end && smooth[right + 1] >= half) right++
+  const bandFwhm = right - left + 1
+  // Reject thin edge shadows / stray handwriting strokes that are far narrower than a real Marker band
+  if (bandFwhm < Math.max(20, exW * 0.34)) return null
+  // Physical gel comb pitch ~= 1.18x diffused prestained Marker band FWHM
+  const pitch = bandFwhm * 1.18
+  if (pitch < Math.max(26, exW * 0.45)) return null
+  return {
+    pitch: Math.max(26, Math.min(exW * 0.98, pitch)),
+    centerX: x1 + (left + right) / 2,
+    fwhm: bandFwhm,
+  }
+}
+
+// Measure center-to-center pitch between adjacent visible ECL bands inside the crop box.
+// Directly pins physical comb spacing when >= 2 adjacent lanes contain signal.
+function measureEclAdjacentBandPitch(eclImg, box, leveling, refPitch = 0) {
+  if (!eclImg || !eclImg.pixels || !box || box.w < 40 || box.h < 12) return 0
+  const px = cropLeveledPixels(eclImg, box, leveling, 255)
+  const w = Math.max(1, Math.round(box.w))
+  const h = Math.max(1, Math.round(box.h))
+  const sampleAll = []
+  const stepX = Math.max(1, Math.floor(w / 180))
+  const stepY = Math.max(1, Math.floor(h / 80))
+  for (let y = 0; y < h; y += stepY) {
+    for (let x = 0; x < w; x += stepX) sampleAll.push(px[y * w + x])
+  }
+  if (!sampleAll.length) return 0
+  sampleAll.sort((a, b) => a - b)
+  const bg = sampleAll[Math.min(sampleAll.length - 1, Math.floor(sampleAll.length * 0.88))]
+  if (bg < 60) return 0
+
+  const raw = new Float32Array(w)
+  for (let x = 0; x < w; x++) {
+    let darkSum = 0
+    let darkMax = 0
+    let n = 0
+    for (let y = 0; y < h; y += stepY) {
+      const d = Math.max(0, bg - px[y * w + x])
+      if (d > 10) darkSum += d
+      if (d > darkMax) darkMax = d
+      n++
+    }
+    raw[x] = (darkSum / Math.max(1, n)) * 0.6 + darkMax * 0.4
+  }
+  const rad = Math.max(2, Math.min(12, Math.round(w * 0.015)))
+  const smooth = new Float32Array(w)
+  let maxSig = 0
+  for (let x = 0; x < w; x++) {
+    let s = 0,
+      c = 0
+    for (let dx = -rad; dx <= rad; dx++) {
+      const k = x + dx
+      if (k >= 0 && k < w) {
+        s += raw[k]
+        c++
+      }
+    }
+    smooth[x] = c ? s / c : 0
+    if (smooth[x] > maxSig) maxSig = smooth[x]
+  }
+  if (maxSig < 16) return 0
+
+  const minSep = Math.max(24, Math.round((refPitch || w / 10) * 0.62))
+  const cut = Math.max(12, maxSig * 0.24)
+  const cand = []
+  for (let x = 2; x < w - 2; x++) {
+    if (smooth[x] >= cut && smooth[x] >= smooth[x - 1] && smooth[x] >= smooth[x + 1]) {
+      cand.push({ x, v: smooth[x] })
+    }
+  }
+  cand.sort((a, b) => b.v - a.v)
+  const peaks = []
+  for (const c of cand) {
+    if (peaks.every((p) => Math.abs(p.x - c.x) >= minSep)) peaks.push(c)
+  }
+  if (peaks.length < 2) return 0
+  peaks.sort((a, b) => a.x - b.x)
+
+  const lo = refPitch > 0 ? refPitch * 0.68 : w / 18
+  const hi = refPitch > 0 ? refPitch * 1.32 : w * 0.5
+  const gaps = []
+  for (let i = 1; i < peaks.length; i++) {
+    const g = peaks[i].x - peaks[i - 1].x
+    if (g >= lo && g <= hi) gaps.push(g)
+  }
+  if (!gaps.length) return 0
+  gaps.sort((a, b) => a - b)
+  const mid = Math.floor(gaps.length / 2)
+  return gaps.length % 2 === 1 ? gaps[mid] : (gaps[mid - 1] + gaps[mid]) / 2
+}
+
+export function isLoadingControlName(name) {
+  const s = String(name || '').toLowerCase()
+  return /\b(actin|b-actin|beta-actin|gapdh|tubulin|a-tubulin|b-tubulin|hsp90|vinculin|lamin|histone|h3|tbp|cox\s*iv|calnexin|atp1a1|na\/k-atpase|b2m|vdac|ponceau)\b|β-actin|α-tubulin|β2m|内参/i.test(
+    s,
+  )
+}
+
+// ECL-first horizontal band peak & autocorrelation sample lane estimator.
+// Operates strictly inside the Marker-excluded sample box and is immune to Marker-edge padding bloat.
+export function analyzeEclSampleLanes(eclImg, box, leveling = null) {
+  if (!eclImg || !eclImg.pixels || !box || !Number.isFinite(box.w) || box.w < 40) {
+    return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+  }
+  const { w, h, pixels: p } = eclImg
+  const x0 = Math.max(0, Math.round(box.x))
+  const x1 = Math.min(w - 1, Math.round(box.x + box.w))
+  const bw = x1 - x0
+  const y0 = Math.max(0, Math.round(box.y - Math.min(45, box.h * 0.5)))
+  const y1 = Math.min(h - 1, Math.round(box.y + box.h + Math.min(25, box.h * 0.25)))
+  if (bw < 40 || y1 - y0 < 8) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+
+  const bgSamples = []
+  for (let y = y0; y <= y1; y += 3) {
+    for (let x = x0; x <= x1; x += 8) bgSamples.push(p[y * w + x])
+  }
+  bgSamples.sort((a, b) => a - b)
+  const bg = bgSamples[Math.floor(bgSamples.length * 0.9)] || 245
+
+  const prof = new Float32Array(bw)
+  const colVals = []
+  for (let i = 0; i < bw; i++) {
+    const x = x0 + i
+    colVals.length = 0
+    for (let y = y0; y <= y1; y += 2) {
+      const d = bg - p[y * w + x]
+      if (d > 0) colVals.push(d)
+    }
+    if (!colVals.length) continue
+    colVals.sort((a, b) => b - a)
+    const take = Math.max(2, Math.min(10, Math.floor(colVals.length * 0.25)))
+    let sum = 0
+    for (let k = 0; k < take; k++) sum += colVals[k]
+    prof[i] = sum / take
+  }
+
+  const smooth = new Float32Array(bw)
+  const tmp = new Float32Array(bw)
+  const rad = Math.max(3, Math.min(8, Math.round(bw / 160)))
+  for (let i = 0; i < bw; i++) {
+    let sum = 0
+    let cnt = 0
+    for (let k = -rad; k <= rad; k++) {
+      const j = i + k
+      if (j >= 0 && j < bw) {
+        sum += prof[j]
+        cnt++
+      }
+    }
+    tmp[i] = sum / cnt
+  }
+  for (let i = 0; i < bw; i++) {
+    let sum = 0
+    let cnt = 0
+    for (let k = -rad; k <= rad; k++) {
+      const j = i + k
+      if (j >= 0 && j < bw) {
+        sum += tmp[j]
+        cnt++
+      }
+    }
+    smooth[i] = sum / cnt
+  }
+
+  let maxV = 0
+  let meanV = 0
+  for (let i = 0; i < bw; i++) {
+    if (smooth[i] > maxV) maxV = smooth[i]
+    meanV += smooth[i]
+  }
+  meanV /= bw
+  if (maxV < 12) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+
+  const minLag = Math.max(42, Math.round(bw / 22))
+  const maxLag = Math.min(260, Math.round(bw / 2.2))
+  let denom = 0
+  for (let i = 0; i < bw; i++) {
+    const d = smooth[i] - meanV
+    denom += d * d
+  }
+  const acf = new Float32Array(maxLag + 1)
+  for (let lag = minLag; lag <= maxLag; lag++) {
+    let num = 0
+    const n = bw - lag
+    for (let i = 0; i < n; i++) num += (smooth[i] - meanV) * (smooth[i + lag] - meanV)
+    acf[lag] = denom > 1e-6 ? num / denom : 0
+  }
+
+  let bestLag = 0
+  let bestAcf = 0
+  const acfPeaks = []
+  for (let lag = minLag + 2; lag <= maxLag - 2; lag++) {
+    if (
+      acf[lag] > 0.22 &&
+      acf[lag] >= acf[lag - 1] &&
+      acf[lag] >= acf[lag + 1] &&
+      acf[lag] >= acf[lag - 2] &&
+      acf[lag] >= acf[lag + 2]
+    ) {
+      acfPeaks.push({ lag, r: acf[lag] })
+    }
+  }
+  if (acfPeaks.length) {
+    const topR = Math.max(...acfPeaks.map((pk) => pk.r))
+    const fund = acfPeaks.find((pk) => pk.r >= topR * 0.75) || acfPeaks[0]
+    bestLag = fund.lag
+    bestAcf = fund.r
+  }
+
+  const minSep = bestLag ? Math.round(bestLag * 0.62) : Math.max(36, Math.round(bw / 20))
+  const thresh = Math.max(10, maxV * 0.16)
+  const rawPeaks = []
+  for (let i = 4; i < bw - 4; i++) {
+    const v = smooth[i]
+    if (v < thresh) continue
+    let isMax = true
+    for (let k = -4; k <= 4; k++) {
+      if (smooth[i + k] > v) {
+        isMax = false
+        break
+      }
+    }
+    if (isMax) rawPeaks.push({ x: i, v })
+  }
+  rawPeaks.sort((a, b) => b.v - a.v)
+  const peaks = []
+  for (const pk of rawPeaks) {
+    if (peaks.every((q) => Math.abs(q.x - pk.x) >= minSep)) peaks.push(pk)
+  }
+  peaks.sort((a, b) => a.x - b.x)
+
+  const diffs = []
+  for (let i = 1; i < peaks.length; i++) {
+    const d = peaks[i].x - peaks[i - 1].x
+    if (d >= minLag && d <= maxLag) diffs.push(d)
+  }
+  diffs.sort((a, b) => a - b)
+  const medDiff = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 0
+
+  let pitch = 0
+  if (bestLag && medDiff && Math.abs(bestLag - medDiff) / Math.max(bestLag, medDiff) < 0.2) {
+    pitch = bestLag * 0.5 + medDiff * 0.5
+  } else if (bestAcf >= 0.4 && bestLag) {
+    pitch = bestLag
+  } else if (medDiff) {
+    pitch = medDiff
+  }
+
+  let lanes = pitch ? Math.round(bw / pitch) : peaks.length
+  if (peaks.length >= 3 && pitch) {
+    const span = peaks[peaks.length - 1].x - peaks[0].x
+    if (span >= bw * 0.72 && Math.abs(lanes - peaks.length) <= 1) {
+      lanes = peaks.length
+    }
+  }
+  lanes = Math.max(0, Math.min(24, lanes))
+  const conf = Math.min(1, bestAcf * 0.6 + (peaks.length >= 4 ? 0.4 : peaks.length * 0.08))
+  return {
+    lanes,
+    peakCount: peaks.length,
+    pitch: Math.round(pitch),
+    acf: Number(bestAcf.toFixed(2)),
+    conf: Number(conf.toFixed(2)),
+  }
+}
+
+// Estimate sample lane count inside a crop box: ECL band-periodicity first, Marker fallback only if ECL is blank.
+export function estimateLanesFromMarkers(
+  box,
+  exclusions = [],
+  fallbackLanes = 0,
+  mergeImg = null,
+  leveling = null,
+  eclImg = null,
+) {
+  if (!box || !Number.isFinite(box.w) || box.w < 20) {
+    return fallbackLanes >= 2 ? fallbackLanes : 0
+  }
+  if (eclImg && eclImg.pixels) {
+    const eclRes = analyzeEclSampleLanes(eclImg, box, leveling)
+    if (eclRes.lanes >= 2 && eclRes.lanes <= 24 && (eclRes.conf >= 0.4 || eclRes.peakCount >= 3)) {
+      return eclRes.lanes
+    }
+  }
+  const exList = Array.isArray(exclusions) ? exclusions : []
+  if (!exList.length) {
+    return fallbackLanes >= 2 ? fallbackLanes : 0
+  }
+  const boxL = box.x
+  const boxR = box.x + box.w
+  const boxMid = (boxL + boxR) / 2
+  const adjMargin = Math.max(120, box.w * 0.42)
+  const adjacent = exList.filter((ex) => {
+    const x1 = Number(ex?.x1)
+    const x2 = Number(ex?.x2)
+    if (!Number.isFinite(x1) || !Number.isFinite(x2)) return false
+    const dist = x2 <= boxL ? boxL - x2 : x1 >= boxR ? x1 - boxR : 0
+    return dist <= adjMargin
+  })
+  const refList = adjacent.length ? adjacent : exList
+
+  const measured = []
+  if (mergeImg && mergeImg.pixels) {
+    for (const ex of refList) {
+      const exW = Math.abs(Number(ex?.x2) - Number(ex?.x1))
+      if (!Number.isFinite(exW) || exW < 12) continue
+      const info = measureTrueMarkerFromMerge(mergeImg, ex, box, leveling)
+      if (info && info.pitch >= Math.max(26, exW * 0.45) && info.pitch <= Math.min(box.w * 0.52, exW * 1.05)) {
+        measured.push({
+          ...info,
+          side: info.centerX < boxMid ? 'left' : 'right',
+        })
+      }
+    }
+  }
+  let markerPitch = 0
+  if (measured.length) {
+    const pitches = measured.map((m) => m.pitch).sort((a, b) => a - b)
+    const mid = Math.floor(pitches.length / 2)
+    markerPitch = pitches.length % 2 === 1 ? pitches[mid] : (pitches[mid - 1] + pitches[mid]) / 2
+  } else {
+    const widths = refList
+      .map((ex) => {
+        const x1 = Number(ex?.x1)
+        const x2 = Number(ex?.x2)
+        return Number.isFinite(x1) && Number.isFinite(x2) ? Math.abs(x2 - x1) : 0
+      })
+      .filter((w) => w >= 18 && w <= box.w * 0.52)
+      .sort((a, b) => a - b)
+    if (!widths.length) {
+      return fallbackLanes >= 2 ? fallbackLanes : 0
+    }
+    markerPitch = Math.max(24, widths[0] * 0.95)
+  }
+
+  const eclPitch = eclImg && eclImg.pixels ? measureEclAdjacentBandPitch(eclImg, box, leveling, markerPitch) : 0
+  const effectivePitch = eclPitch > 0 ? eclPitch * 0.7 + markerPitch * 0.3 : markerPitch
+
+  const leftMarkers = measured.filter((m) => m.side === 'left').sort((a, b) => b.centerX - a.centerX)
+  const rightMarkers = measured.filter((m) => m.side === 'right').sort((a, b) => a.centerX - b.centerX)
+  let est = 0
+  if (leftMarkers.length && rightMarkers.length) {
+    const leftM = leftMarkers[0]
+    const rightM = rightMarkers[0]
+    const gapL = boxL - leftM.centerX
+    const gapR = rightM.centerX - boxR
+    if (gapL >= 0 && gapR >= 0 && gapL <= effectivePitch * 1.65 && gapR <= effectivePitch * 1.65) {
+      est = Math.round((rightM.centerX - leftM.centerX) / effectivePitch) - 1
+    }
+  }
+  if (!est) est = Math.round(box.w / effectivePitch)
+  if (est >= 2 && est <= 24) return est
+  if (est > 24) return 24
+  return fallbackLanes >= 2 ? fallbackLanes : 2
+}
+
+// Detect vertically distinct band clusters inside a crop box (e.g. GSDMD-FL + GSDMD-N).
+// Purely analytical helper for suggesting multi-band labels; never modifies pixels.
+export function detectVerticalBandsInBox(eclImg, box, leveling = null, markers = []) {
+  if (!eclImg || !box || box.w < 8 || box.h < 18) return { count: 0, bands: [] }
+  const p = cropLeveledPixels(eclImg, box, leveling, 255)
+  const w = box.w
+  const h = box.h
+  const stepX = Math.max(1, Math.round(w / 140))
+  const colXs = []
+  for (let x = 1; x < w - 1; x += stepX) colXs.push(x)
+  if (colXs.length < 3) return { count: 0, bands: [] }
+
+  const colBg = new Float32Array(colXs.length)
+  const diffs = []
+  const stepY = Math.max(1, Math.round(h / 80))
+  for (let ci = 0; ci < colXs.length; ci++) {
+    const x = colXs[ci]
+    const vals = []
+    for (let y = 0; y < h; y += stepY) vals.push(p[y * w + x])
+    vals.sort((a, b) => a - b)
+    const bg = percentileFromSorted(vals, 0.85)
+    colBg[ci] = bg
+    const med = percentileFromSorted(vals, 0.5)
+    for (let k = 0; k < vals.length; k += 2) diffs.push(Math.abs(vals[k] - med))
+  }
+  diffs.sort((a, b) => a - b)
+  const mad = Math.max(1.5, percentileFromSorted(diffs, 0.5))
+  const darkCut = Math.max(12, mad * 4.2)
+
+  // Divide crop width into horizontal lane-like segments so partial-lane cleaved bands
+  // (e.g. GSDMD-N appearing only in 1-3 stimulated lanes while FL appears in all lanes)
+  // are never drowned out by whole-row summation!
+  const nSeg = Math.max(3, Math.min(10, Math.round(w / 28)))
+  const raw = new Float32Array(h)
+  const segSums = new Float32Array(nSeg)
+  const segCnts = new Float32Array(nSeg)
+  for (let y = 0; y < h; y++) {
+    const off = y * w
+    segSums.fill(0)
+    segCnts.fill(0)
+    for (let ci = 0; ci < colXs.length; ci++) {
+      const x = colXs[ci]
+      const avg = (p[off + x - 1] + p[off + x] + p[off + x + 1]) / 3
+      const d = colBg[ci] - avg
+      const si = Math.min(nSeg - 1, Math.floor((ci / colXs.length) * nSeg))
+      segCnts[si]++
+      if (d > darkCut) segSums[si] += d
+    }
+    // Use the strongest local segment intensity + 0.35 * average across all segments
+    // so both full-width bands (FL) and single/partial-lane cleaved bands (N, p20) score strongly.
+    let topSeg = 0
+    let sumAll = 0
+    for (let si = 0; si < nSeg; si++) {
+      const meanSeg = segCnts[si] ? segSums[si] / segCnts[si] : 0
+      if (meanSeg > topSeg) topSeg = meanSeg
+      sumAll += meanSeg
+    }
+    raw[y] = topSeg + 0.35 * (sumAll / nSeg)
+  }
+
+  const rSmooth = Math.max(1, Math.min(4, Math.round(h * 0.025)))
+  const smooth = new Float32Array(h)
+  let maxVal = 0
+  for (let y = 0; y < h; y++) {
+    let s = 0
+    let c = 0
+    for (let dy = -rSmooth; dy <= rSmooth; dy++) {
+      const yy = y + dy
+      if (yy >= 0 && yy < h) {
+        s += raw[yy]
+        c++
+      }
+    }
+    smooth[y] = s / c
+    if (smooth[y] > maxVal) maxVal = smooth[y]
+  }
+
+  const minScore = Math.max(4.5, darkCut * 0.25)
+  if (maxVal < minScore) return { count: 0, bands: [] }
+
+  // Find local maxima separated by at least 16% of crop height (or 9 px)
+  const candidates = []
+  const win = Math.max(3, Math.round(h * 0.06))
+  for (let y = 2; y < h - 2; y++) {
+    const v = smooth[y]
+    if (v < Math.max(minScore, maxVal * 0.1)) continue
+    let isPeak = true
+    for (let dy = -win; dy <= win; dy++) {
+      if (!dy) continue
+      const yy = y + dy
+      if (yy >= 0 && yy < h && smooth[yy] > v) {
+        isPeak = false
+        break
+      }
+    }
+    if (isPeak) candidates.push({ y, strength: v })
+  }
+
+  // Enforce valley separation between adjacent peaks
+  const minSep = Math.max(9, Math.round(h * 0.16))
+  candidates.sort((a, b) => b.strength - a.strength)
+  const kept = []
+  for (const c of candidates) {
+    let ok = true
+    for (const k of kept) {
+      if (Math.abs(c.y - k.y) < minSep) {
+        ok = false
+        break
+      }
+      const y0 = Math.min(c.y, k.y)
+      const y1 = Math.max(c.y, k.y)
+      let valley = Infinity
+      for (let yy = y0; yy <= y1; yy++) if (smooth[yy] < valley) valley = smooth[yy]
+      if (valley > Math.min(c.strength, k.strength) * 0.55) {
+        ok = false
+        break
+      }
+    }
+    if (ok) kept.push(c)
+    if (kept.length >= 4) break
+  }
+  kept.sort((a, b) => a.y - b.y)
+
+  // Optional log-linear kDa estimation from confirmed Markers (for display hint only)
+  const refPts = (markers || [])
+    .filter((mk) => mk && mk.confirmed && Number.isFinite(mk.kda) && mk.kda > 0)
+    .map((mk) => {
+      const fp = forwardPoint({ x: mk.x, y: mk.y }, leveling)
+      return { y: fp.y - box.y, kda: mk.kda }
+    })
+    .sort((a, b) => a.y - b.y)
+
+  function estimateKDa(yLocal) {
+    if (refPts.length < 2) return null
+    let i0 = 0
+    let i1 = 1
+    for (let i = 0; i < refPts.length - 1; i++) {
+      i0 = i
+      i1 = i + 1
+      if (yLocal <= refPts[i + 1].y) break
+    }
+    const a = refPts[i0]
+    const b = refPts[i1]
+    if (Math.abs(b.y - a.y) < 2) return Math.round(a.kda)
+    const frac = (yLocal - a.y) / (b.y - a.y)
+    const logK = Math.log(a.kda) + frac * (Math.log(b.kda) - Math.log(a.kda))
+    const est = Math.exp(logK)
+    if (!Number.isFinite(est) || est < 1 || est > 2000) return null
+    return Math.round(est)
+  }
+
+  const bands = kept.map((c) => ({
+    y: c.y,
+    t: Math.round((c.y / h) * 1000) / 1000,
+    estKDa: estimateKDa(c.y),
+    strength: Math.round(c.strength),
+  }))
+  return { count: bands.length, bands }
+}
+
+// Estimate corrective leveling angle (deg, same sign convention as computeLeveling / normalizeLevelingAngle).
+// Priority 1: Theil-Sen median slope across horizontal slices of the primary ECL band inside `box`.
+// Priority 2: Fallback to Merge membrane-edge tilt (`-mergeTiltDeg`) when ECL signal is too sparse.
+export function estimateAutoLevelAngle(eclImg, box, mergeTiltDeg = 0) {
+  const MIN_DEG = 0.6
+  const MAX_DEG = 12.0
+
+  if (eclImg && eclImg.pixels && box && box.w >= 60 && box.h >= 16) {
+    const { w, h, pixels: p } = eclImg
+    const x0 = Math.max(0, Math.round(box.x))
+    const x1 = Math.min(w - 1, Math.round(box.x + box.w))
+    const y0 = Math.max(0, Math.round(box.y))
+    const y1 = Math.min(h - 1, Math.round(box.y + box.h))
+    const bw = x1 - x0
+    const bh = y1 - y0
+    if (bw >= 60 && bh >= 16) {
+      // Local background (90th percentile inside box)
+      const bgSamp = []
+      const stepY = Math.max(1, Math.floor(bh / 24))
+      const stepX = Math.max(1, Math.floor(bw / 32))
+      for (let y = y0; y <= y1; y += stepY) {
+        for (let x = x0; x <= x1; x += stepX) bgSamp.push(p[y * w + x])
+      }
+      bgSamp.sort((a, b) => a - b)
+      const bg = bgSamp[Math.floor(bgSamp.length * 0.9)] || 245
+
+      const nSlices = Math.max(8, Math.min(18, Math.round(bw / 55)))
+      const sliceW = bw / nSlices
+      const sliceProfiles = []
+      let globalMax = 0
+
+      for (let i = 0; i < nSlices; i++) {
+        const sx0 = Math.round(x0 + i * sliceW)
+        const sx1 = Math.max(sx0 + 1, Math.round(x0 + (i + 1) * sliceW))
+        const raw = new Float32Array(bh)
+        for (let y = 0; y < bh; y++) {
+          let sum = 0
+          const rowOff = (y0 + y) * w
+          for (let x = sx0; x < sx1; x++) {
+            const d = bg - p[rowOff + x]
+            if (d > 0) sum += d
+          }
+          raw[y] = sum / (sx1 - sx0)
+        }
+        const sm = new Float32Array(bh)
+        let bestY = 0
+        let bestV = 0
+        for (let y = 0; y < bh; y++) {
+          const v =
+            ((y > 0 ? raw[y - 1] : raw[y]) + raw[y] * 2 + (y + 1 < bh ? raw[y + 1] : raw[y])) / 4
+          sm[y] = v
+          if (v > bestV) {
+            bestV = v
+            bestY = y
+          }
+        }
+        if (bestV > globalMax) globalMax = bestV
+        sliceProfiles.push({ cx: (sx0 + sx1) * 0.5, sm, bestY, bestV })
+      }
+
+      const thr = Math.max(14, globalMax * 0.22)
+      const strong = sliceProfiles.filter((s) => s.bestV >= thr)
+      if (strong.length >= 3) {
+        const ys = strong.map((s) => s.bestY).sort((a, b) => a - b)
+        const medY = ys[Math.floor(ys.length / 2)]
+        const halfWin = Math.max(20, Math.round(bh * 0.28))
+
+        // Re-track the SAME primary band near medY to reject secondary cleaved bands
+        const pts = []
+        for (const sl of sliceProfiles) {
+          const lo = Math.max(0, medY - halfWin)
+          const hi = Math.min(bh - 1, medY + halfWin)
+          let pkY = lo
+          let pkV = 0
+          for (let y = lo; y <= hi; y++) {
+            if (sl.sm[y] > pkV) {
+              pkV = sl.sm[y]
+              pkY = y
+            }
+          }
+          if (pkV < thr) continue
+          // Sub-pixel weighted centroid around pkY
+          let wSum = 0
+          let ySum = 0
+          const cLo = Math.max(lo, pkY - 4)
+          const cHi = Math.min(hi, pkY + 4)
+          for (let y = cLo; y <= cHi; y++) {
+            const wgt = Math.max(0, sl.sm[y] - pkV * 0.35)
+            wSum += wgt
+            ySum += y * wgt
+          }
+          const subY = wSum > 0 ? ySum / wSum : pkY
+          pts.push({ x: sl.cx, y: y0 + subY })
+        }
+
+        if (pts.length >= 3) {
+          const spanX = pts[pts.length - 1].x - pts[0].x
+          if (spanX >= bw * 0.38) {
+            const slopes = []
+            for (let a = 0; a < pts.length; a++) {
+              for (let b = a + 1; b < pts.length; b++) {
+                const dx = pts[b].x - pts[a].x
+                if (dx >= bw * 0.15) slopes.push((pts[b].y - pts[a].y) / dx)
+              }
+            }
+            if (slopes.length >= 2) {
+              slopes.sort((a, b) => a - b)
+              const slope = slopes[Math.floor(slopes.length / 2)]
+              const intercepts = pts.map((pt) => pt.y - slope * pt.x).sort((a, b) => a - b)
+              const intercept = intercepts[Math.floor(intercepts.length / 2)]
+              const resids = pts
+                .map((pt) => Math.abs(pt.y - (intercept + slope * pt.x)))
+                .sort((a, b) => a - b)
+              const mad = resids[Math.floor(resids.length / 2)]
+              if (mad <= Math.max(5.5, bh * 0.1)) {
+                const rawDeg = (-Math.atan(slope) * 180) / Math.PI
+                const deg = Math.round(rawDeg * 100) / 100
+                if (Math.abs(deg) <= MAX_DEG) {
+                  return {
+                    angleDeg: Math.abs(deg) >= MIN_DEG ? deg : 0,
+                    measuredDeg: deg,
+                    source: 'band',
+                    confidence: 0.9,
+                    usedSlices: pts.length,
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback: Merge membrane-edge tilt
+  const mDeg = Math.round(-Number(mergeTiltDeg || 0) * 100) / 100
+  if (Number.isFinite(mDeg) && Math.abs(mDeg) >= MIN_DEG && Math.abs(mDeg) <= MAX_DEG) {
+    return {
+      angleDeg: mDeg,
+      measuredDeg: mDeg,
+      source: 'membrane',
+      confidence: 0.7,
+      usedSlices: 0,
+    }
+  }
+  return { angleDeg: 0, measuredDeg: 0, source: 'none', confidence: 0, usedSlices: 0 }
+}

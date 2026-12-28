@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "ag-psd": "^34.4.1",
+    "esbuild": "^0.25.12",
+    "fflate": "^0.8.2",
+    "pdf-lib": "^1.17.1",
+    "pptxgenjs": "^4.0.1"
+  },
+  "name": "gelfig",
+  "version": "1.0.4",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test"
+  },
+  "private": true
+}
