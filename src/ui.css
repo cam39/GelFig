@@ -5579,3 +5579,84 @@ aside:last-child .scroll {
   border-color: rgba(37, 99, 235, 0.35) !important;
   background: rgba(37, 99, 235, 0.07) !important;
 }
+
+/* Lab Notes customizable schema & auto-guess */
+.ln-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.ln-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ln-field-head label {
+  margin-bottom: 0;
+}
+.ln-field-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.ln-mini-btn {
+  padding: 1px 6px !important;
+  font-size: 11px !important;
+  line-height: 1.45 !important;
+  height: auto !important;
+  border-radius: 5px !important;
+  background: var(--bg-soft, #f3f5f8) !important;
+  color: var(--ink-2, #475569) !important;
+  border: 1px solid var(--line, #dce3ec) !important;
+}
+.ln-mini-btn:hover:not(:disabled) {
+  border-color: var(--accent, #2563eb) !important;
+  color: var(--accent, #2563eb) !important;
+}
+.ln-mini-add {
+  color: var(--accent, #2563eb) !important;
+  border-color: rgba(37, 99, 235, 0.35) !important;
+}
+.ln-mini-del:hover:not(:disabled) {
+  color: #dc2626 !important;
+  border-color: rgba(220, 38, 38, 0.45) !important;
+}
+.ln-schema-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(37, 99, 235, 0.05);
+  border: 1px dashed rgba(37, 99, 235, 0.25);
+}
+.ln-full-span {
+  grid-column: 1 / -1;
+}
+.ln-auto-guess {
+  background: rgba(37, 99, 235, 0.06) !important;
+  border-color: rgba(37, 99, 235, 0.45) !important;
+  color: var(--accent, #1d4ed8) !important;
+}
+.ln-guess-tag {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(37, 99, 235, 0.1);
+  color: var(--accent, #2563eb);
+  white-space: nowrap;
+}
+[data-theme="dark"] .ln-auto-guess {
+  background: rgba(59, 130, 246, 0.14) !important;
+  color: #93c5fd !important;
+}
+[data-theme="dark"] .ln-schema-bar {
+  background: rgba(59, 130, 246, 0.08);
+  border-color: rgba(96, 165, 250, 0.3);
+}

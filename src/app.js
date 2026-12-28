@@ -131,9 +131,9 @@ function loadLabChips() {
     if (raw) {
       const parsed = JSON.parse(raw)
       if (parsed && typeof parsed === 'object') {
-        for (const k of Object.keys(base)) {
-          if (Array.isArray(parsed[k])) {
-            base[k] = parsed[k].map((x) => String(x || '').trim()).filter(Boolean)
+        for (const [k, arr] of Object.entries(parsed)) {
+          if (Array.isArray(arr)) {
+            base[k] = arr.map((x) => String(x || '').trim()).filter(Boolean)
           }
         }
       }
@@ -147,6 +147,226 @@ function saveLabChips() {
   } catch {}
 }
 let labChips = loadLabChips()
+
+const LAB_SCHEMA_KEY = 'gelfig_lab_schema_v1'
+const LAB_SCHEMA_PRESETS = {
+  default: [
+    {
+      id: 'basic',
+      title: '① 基本信息',
+      layout: 'grid4',
+      fields: [
+        { id: 'date', label: '实验日期', type: 'date', ph: 'YYYY-MM-DD' },
+        { id: 'operator', label: '实验人', type: 'text', ph: '可选' },
+        { id: 'cellLine', label: '细胞系', type: 'text', ph: '如 HEK293T' },
+        { id: 'genotype', label: '基因型', type: 'text', ph: '如 WT / KO' },
+      ],
+    },
+    {
+      id: 'process',
+      title: '② 实验处理流程（支持多句详细描述）',
+      layout: 'stack',
+      fields: [
+        { id: 'plating', label: '铺板 / 铺皿情况', type: 'textarea', ph: '如 12孔板 5×10⁵/孔 过夜；或 60-mm 皿铺板至 80% 汇合度', rows: 2 },
+        { id: 'stimulation', label: '刺激与处理条件', type: 'textarea', ph: '如 LPS 100 ng/mL 预刺激 3 h 后，加入处理试剂', rows: 2 },
+        { id: 'harvesting', label: '收样 / 裂解与浓缩', type: 'textarea', ph: '如 WCL 使用 RIPA + 蛋白酶抑制剂裂解；上清 SN 经氯仿-甲醇法或 TCA 法沉淀浓缩', rows: 2 },
+      ],
+    },
+    {
+      id: 'wb',
+      title: '③ 电泳、转膜与孵育',
+      layout: 'grid2',
+      fields: [
+        { id: 'gelSpec', label: '凝胶规格', type: 'text', ph: '如 10% 15孔 / 17孔 / 21孔 SDS-PAGE' },
+        { id: 'loading', label: '上样量', type: 'text', ph: '如 20 μg / 15 μL' },
+        { id: 'transfer', label: '转膜条件', type: 'text', ph: '如 0.22 μm PVDF，300 mA 60 min' },
+        { id: 'incubation', label: '一二抗孵育', type: 'text', ph: '如 5%脱脂奶封闭1h，一抗4℃过夜' },
+        { id: 'notes', label: '补充备注', type: 'textarea', ph: '条带异常、重复次数、特殊试剂批号等', rows: 2, fullWidth: true },
+      ],
+    },
+  ],
+  coip: [
+    {
+      id: 'basic',
+      title: '① 基本信息',
+      layout: 'grid4',
+      fields: [
+        { id: 'date', label: '实验日期', type: 'date', ph: 'YYYY-MM-DD' },
+        { id: 'operator', label: '实验人', type: 'text', ph: '可选' },
+        { id: 'cellLine', label: '细胞系', type: 'text', ph: '如 HEK293T' },
+        { id: 'genotype', label: '基因型 / 稳转株', type: 'text', ph: '如 WT / Stable' },
+      ],
+    },
+    {
+      id: 'process',
+      title: '② 铺板、瞬转与 Co-IP 流程',
+      layout: 'stack',
+      fields: [
+        { id: 'plating', label: '铺板 / 铺皿情况', type: 'textarea', ph: '如 60-mm 皿或 6孔板铺板至 70–80% 汇合度', rows: 2 },
+        { id: 'transfection', label: '质粒瞬转 / 转染条件', type: 'textarea', ph: '如 PEI / Lipo3000 转染 Flag-A (1 μg) + Myc-B (1 μg)，24 h 后收样', rows: 2 },
+        { id: 'stimulation', label: '药物 / 刺激处理', type: 'textarea', ph: '如收样前 6 h 加入 MG132 (10 μM) 或对应刺激物', rows: 2 },
+        { id: 'harvesting', label: '裂解与 IP 免疫共沉淀', type: 'textarea', ph: '如 NP-40 裂解液冰上裂解 30 min；留取 5% Input，其余加 Flag-beads 4℃ 孵育 3 h 后洗脱', rows: 2 },
+      ],
+    },
+    {
+      id: 'wb',
+      title: '③ 电泳、转膜与孵育',
+      layout: 'grid2',
+      fields: [
+        { id: 'gelSpec', label: '凝胶规格', type: 'text', ph: '如 10% SDS-PAGE' },
+        { id: 'loading', label: '上样量', type: 'text', ph: '如 Input 10 μL / IP 15 μL' },
+        { id: 'transfer', label: '转膜条件', type: 'text', ph: '如 0.22 μm PVDF，300 mA 60 min' },
+        { id: 'incubation', label: '一二抗孵育', type: 'text', ph: '如 5%脱脂奶封闭1h，一抗4℃过夜' },
+        { id: 'notes', label: '补充备注', type: 'textarea', ph: '条带异常、重复次数、特殊试剂批号等', rows: 2, fullWidth: true },
+      ],
+    },
+  ],
+  animal: [
+    {
+      id: 'basic',
+      title: '① 基本信息',
+      layout: 'grid4',
+      fields: [
+        { id: 'date', label: '实验日期', type: 'date', ph: 'YYYY-MM-DD' },
+        { id: 'operator', label: '实验人', type: 'text', ph: '可选' },
+        { id: 'cellLine', label: '动物品系 / 周龄', type: 'text', ph: '如 C57BL/6J 8w 雄鼠' },
+        { id: 'genotype', label: '基因型', type: 'text', ph: '如 WT / cKO' },
+      ],
+    },
+    {
+      id: 'process',
+      title: '② 造模、取材与组织裂解',
+      layout: 'stack',
+      fields: [
+        { id: 'stimulation', label: '造模与给药处理', type: 'textarea', ph: '如腹腔注射 / 灌胃给药剂量、频次与持续天数', rows: 2 },
+        { id: 'plating', label: '取材部位与保存', type: 'textarea', ph: '如肝脏 / 脾脏 / 脑皮层，液氮速冻后 -80℃ 保存', rows: 2 },
+        { id: 'harvesting', label: '组织匀浆与裂解', type: 'textarea', ph: '如 RIPA + 蛋白酶/磷酸酶抑制剂低温研磨，12000 g 4℃ 离心 15 min 取上清 BCA 定量', rows: 2 },
+      ],
+    },
+    {
+      id: 'wb',
+      title: '③ 电泳、转膜与孵育',
+      layout: 'grid2',
+      fields: [
+        { id: 'gelSpec', label: '凝胶规格', type: 'text', ph: '如 10% SDS-PAGE' },
+        { id: 'loading', label: '上样量', type: 'text', ph: '如 30 μg / 15 μL' },
+        { id: 'transfer', label: '转膜条件', type: 'text', ph: '如 0.22 μm PVDF，300 mA 60 min' },
+        { id: 'incubation', label: '一二抗孵育', type: 'text', ph: '如 5%脱脂奶封闭1h，一抗4℃过夜' },
+        { id: 'notes', label: '补充备注', type: 'textarea', ph: '样本编号对应关系、异常情况等', rows: 2, fullWidth: true },
+      ],
+    },
+  ],
+}
+function cloneLabSchemaPreset(key = 'default') {
+  const srcList = LAB_SCHEMA_PRESETS[key] || LAB_SCHEMA_PRESETS.default
+  return srcList.map((sec) => ({
+    ...sec,
+    fields: sec.fields.map((f) => ({ ...f })),
+  }))
+}
+function loadLabSchema() {
+  try {
+    const raw = localStorage.getItem(LAB_SCHEMA_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      if (Array.isArray(parsed) && parsed.length) {
+        const cleaned = parsed
+          .filter((sec) => sec && typeof sec === 'object' && sec.id && Array.isArray(sec.fields))
+          .map((sec) => ({
+            id: String(sec.id),
+            title: String(sec.title || '自定义区块'),
+            layout: sec.layout === 'grid4' || sec.layout === 'grid2' ? sec.layout : 'stack',
+            fields: sec.fields
+              .filter((f) => f && f.id && f.label)
+              .map((f) => ({
+                id: String(f.id),
+                label: String(f.label),
+                type: f.type === 'date' || f.type === 'textarea' ? f.type : 'text',
+                ph: String(f.ph || ''),
+                rows: Number(f.rows) || 2,
+                fullWidth: !!f.fullWidth,
+              })),
+          }))
+        if (cleaned.length) return cleaned
+      }
+    }
+  } catch {}
+  return cloneLabSchemaPreset('default')
+}
+function saveLabSchema() {
+  try {
+    localStorage.setItem(LAB_SCHEMA_KEY, JSON.stringify(labSchema))
+  } catch {}
+}
+let labSchema = loadLabSchema()
+let labFieldEditMode = false
+
+function allLabSchemaFields() {
+  const out = []
+  for (const sec of labSchema) {
+    for (const f of sec.fields) out.push({ ...f, secId: sec.id, secTitle: sec.title })
+  }
+  return out
+}
+
+const KNOWN_CELL_LINES = [
+  [/\bHEK\s*-?\s*293FT\b/i, 'HEK293FT'],
+  [/\b293FT\b/i, 'HEK293FT'],
+  [/\bHEK\s*-?\s*293T\b/i, 'HEK293T'],
+  [/\b293T\b/i, 'HEK293T'],
+  [/\bHEK\s*-?\s*293A\b/i, 'HEK293A'],
+  [/\b293A\b/i, 'HEK293A'],
+  [/\bHEK\s*-?\s*293\b/i, 'HEK293'],
+  [/\biBMDMs?\b/i, 'iBMDM'],
+  [/\bBMDMs?\b/i, 'BMDM'],
+  [/\bTHP\s*-?\s*1\b/i, 'THP-1'],
+  [/\bHeLa\b/i, 'HeLa'],
+  [/\bA549\b/i, 'A549'],
+  [/\bRAW\s*264\.?7\b/i, 'RAW264.7'],
+  [/\bU2OS\b/i, 'U2OS'],
+  [/\bMCF\s*-?\s*7\b/i, 'MCF-7'],
+  [/\bHepG2\b/i, 'HepG2'],
+  [/\bHuh\s*-?\s*7\b/i, 'Huh7'],
+  [/\bJurkat\b/i, 'Jurkat'],
+  [/\bMEFs?\b/i, 'MEF'],
+  [/\bNIH\s*-?\s*3T3\b/i, 'NIH3T3'],
+  [/\b3T3\b/i, 'NIH3T3'],
+  [/\bSH\s*-?\s*SY5Y\b/i, 'SH-SY5Y'],
+  [/\bPC\s*-?\s*12\b/i, 'PC12'],
+  [/\bCaco\s*-?\s*2\b/i, 'Caco-2'],
+  [/\bHCT\s*-?\s*116\b/i, 'HCT116'],
+  [/\bK562\b/i, 'K562'],
+  [/\bCHO\b/i, 'CHO'],
+  [/\bVero\b/i, 'Vero'],
+  [/\bCOS\s*-?\s*7\b/i, 'COS-7'],
+  [/\bBV\s*-?\s*2\b/i, 'BV2'],
+  [/\bJ774A\.?1\b/i, 'J774A.1'],
+  [/\bL929\b/i, 'L929'],
+  [/\bMDCK\b/i, 'MDCK'],
+  [/\bHL\s*-?\s*60\b/i, 'HL-60'],
+  [/\bU937\b/i, 'U937'],
+  [/\bHaCaT\b/i, 'HaCaT'],
+  [/\bHUVEC\b/i, 'HUVEC'],
+  [/\bMDA\s*-?\s*MB\s*-?\s*231\b/i, 'MDA-MB-231'],
+  [/\bB16(?:F10)?\b/i, 'B16'],
+  [/\b4T1\b/i, '4T1'],
+  [/\bCT26\b/i, 'CT26'],
+  [/\bMC38\b/i, 'MC38'],
+]
+
+function guessCellLineFromFolder(folderName) {
+  const txt = String(folderName || '').trim()
+  if (!txt) return ''
+  const found = []
+  for (const [re, canon] of KNOWN_CELL_LINES) {
+    if (re.test(txt) && !found.includes(canon)) {
+      if (canon === 'BMDM' && found.includes('iBMDM')) continue
+      if (canon === 'HEK293' && found.some((x) => x.startsWith('HEK293'))) continue
+      found.push(canon)
+    }
+  }
+  return found.join(' / ')
+}
 
 function loadPrefs() {
   try {
@@ -7560,31 +7780,22 @@ function openPanelManageDialog() {
 }
 
 function readOpenLabNotesForm() {
-  const fields = [
-    'date',
-    'operator',
-    'cellLine',
-    'genotype',
-    'plating',
-    'stimulation',
-    'harvesting',
-    'gelSpec',
-    'loading',
-    'transfer',
-    'incubation',
-    'notes',
-  ]
   const out = {}
-  for (const k of fields) {
-    const el = $('#ln-' + k)
-    if (el) out[k] = el.value
+  for (const f of allLabSchemaFields()) {
+    const el = $('#ln-' + f.id)
+    if (el) out[f.id] = el.value
   }
   return out
 }
 
 function openLabNotesDialog(draftOverride = null) {
   const ln = { ...defaultLabNotes(), ...(s.labNotes || {}), ...(draftOverride || {}) }
-  if (!ln.date) ln.date = s.detectedFolderDate || todayISO()
+  if (!ln.date && draftOverride === null) ln.date = s.detectedFolderDate || todayISO()
+
+  const folderGuessCell =
+    draftOverride === null && !String(ln.cellLine || '').trim() && !String(s.cellLine || '').trim()
+      ? guessCellLineFromFolder(s.sourceFolder)
+      : ''
 
   const tplBar =
     '<div class="tpl-bar">' +
@@ -7596,22 +7807,38 @@ function openLabNotesDialog(draftOverride = null) {
     btn('dellabtpl', '删除模板', 'link', '', !labTemplates.length) +
     '</div>' +
     '<div class="ln-chip-toolbar">' +
-    '<span>点击下方快捷选项可快速填入，也可自由添加或管理个人常用选项（自动本机保存并随归档备份）。</span>' +
+    '<span>点击快捷选项可快速填入；也可点右侧「自定义字段」自由改小标题、调顺序或增减条目（全局生效）。</span>' +
     '<span class="row" style="gap:6px;flex-shrink:0">' +
+    btn(
+      'lnfieldtoggle',
+      labFieldEditMode ? '完成自定义' : '自定义字段',
+      labFieldEditMode ? 'active' : 'outline',
+      '自定义小标题、调整顺序或增减实验详情字段（全局保存）',
+    ) +
     btn(
       'lnchiptoggle',
       labChipEditMode ? '完成管理' : '管理选项',
       labChipEditMode ? 'active' : 'outline',
-      '切换删除预设选项模式',
+      '切换删除预设快捷选项模式',
     ) +
-    (labChipEditMode ? btn('lnchipreset', '恢复默认', 'link', '恢复所有板块默认预设选项') : '') +
-    '</span></div>'
+    (labChipEditMode ? btn('lnchipreset', '恢复默认选项', 'link', '恢复所有板块默认预设快捷选项') : '') +
+    '</span></div>' +
+    (labFieldEditMode
+      ? '<div class="ln-schema-bar">' +
+        '<span class="muted" style="font-size:11.5px">一键套用字段结构：</span>' +
+        btn('lnschemapreset:default', '细胞刺激通用', 'outline', '标准细胞铺板/刺激/收样结构') +
+        btn('lnschemapreset:coip', '质粒瞬转 · Co-IP', 'outline', '包含质粒瞬转与 IP 免疫共沉淀字段') +
+        btn('lnschemapreset:animal', '动物组织样本', 'outline', '适配动物品系/造模/取材/组织匀浆') +
+        btn('lnschemareset', '恢复默认字段', 'link', '重置全部自定义字段为出厂默认') +
+        '</div>'
+      : '')
 
-  const chipsFor = (id) => {
-    if (id === 'date') {
+  const chipsFor = (f, secId) => {
+    const id = f.id
+    if (id === 'date' || f.type === 'date') {
       return (
         '<div class="ln-today-row">' +
-        btn('lnusedate:' + todayISO(), '今天', 'ln-today-btn', '将实验日期设为今天 (' + todayISO() + ')') +
+        btn('lnusedate:' + todayISO(), '今天', 'ln-today-btn', '将日期设为今天 (' + todayISO() + ')') +
         (s.detectedFolderDate && s.detectedFolderDate !== todayISO()
           ? btn(
               'lnusedate:' + s.detectedFolderDate,
@@ -7623,7 +7850,11 @@ function openLabNotesDialog(draftOverride = null) {
         '</div>'
       )
     }
-    if (!Object.prototype.hasOwnProperty.call(labChips, id)) return ''
+    const hasChips =
+      Object.prototype.hasOwnProperty.call(labChips, id) ||
+      secId !== 'basic' ||
+      labChipEditMode
+    if (!hasChips) return ''
     const arr = labChips[id] || []
     return (
       '<div class="preset-chips" style="margin-top:4px">' +
@@ -7647,63 +7878,106 @@ function openLabNotesDialog(draftOverride = null) {
     )
   }
 
-  const fld = (id, label, val, ph = '', type = 'text') =>
-    '<div class="ln-field"><label for="ln-' +
-    id +
-    '">' +
-    label +
-    '</label><input id="ln-' +
-    id +
-    '" type="' +
-    type +
-    '" class="txt" value="' +
-    esc(val || '') +
-    '" placeholder="' +
-    esc(ph) +
-    '">' +
-    chipsFor(id) +
-    '</div>'
+  const renderField = (sec, f, idx) => {
+    const isCellAuto = f.id === 'cellLine' && !!folderGuessCell
+    const val = isCellAuto
+      ? folderGuessCell
+      : f.id === 'cellLine'
+        ? ln.cellLine || s.cellLine || ''
+        : ln[f.id] || ''
+    const editTools = labFieldEditMode
+      ? '<span class="ln-field-tools">' +
+        btn('lnfieldrename:' + sec.id + ':' + f.id, '改名', 'ln-mini-btn', '修改该项小标题') +
+        btn('lnfieldmove:' + sec.id + ':' + f.id + ':-1', '↑', 'ln-mini-btn', '上移/前移', idx === 0) +
+        btn('lnfieldmove:' + sec.id + ':' + f.id + ':1', '↓', 'ln-mini-btn', '下移/后移', idx === sec.fields.length - 1) +
+        (f.type !== 'date'
+          ? btn(
+              'lnfieldtype:' + sec.id + ':' + f.id,
+              f.type === 'textarea' ? '改单行' : '改多行',
+              'ln-mini-btn',
+              '切换单行输入框 / 多行文本框',
+            )
+          : '') +
+        btn('lnfielddel:' + sec.id + ':' + f.id, '×', 'ln-mini-btn ln-mini-del', '删除此字段') +
+        '</span>'
+      : ''
+    const guessTag = isCellAuto
+      ? '<span class="ln-guess-tag" title="从原图文件夹名自动识别：点击或按 Tab 进入自动全选，按 Tab 接受，直接输入即可覆盖">文件夹识别 · Tab 接受</span>'
+      : ''
+    const wrapCls = 'ln-field' + (f.fullWidth || (sec.layout === 'grid2' && f.type === 'textarea') ? ' ln-full-span' : '')
+    const head =
+      '<div class="ln-field-head"><label for="ln-' +
+      esc(f.id) +
+      '">' +
+      esc(f.label) +
+      '</label>' +
+      guessTag +
+      editTools +
+      '</div>'
+    const ctrl =
+      f.type === 'textarea'
+        ? '<textarea id="ln-' +
+          esc(f.id) +
+          '" class="ln-textarea' +
+          (isCellAuto ? ' ln-auto-guess' : '') +
+          '" rows="' +
+          (f.rows || 2) +
+          '" placeholder="' +
+          esc(f.ph || '') +
+          '"' +
+          (isCellAuto ? ' data-auto-guess="1"' : '') +
+          '>' +
+          esc(val) +
+          '</textarea>'
+        : '<input id="ln-' +
+          esc(f.id) +
+          '" type="' +
+          (f.type === 'date' ? 'date' : 'text') +
+          '" class="txt' +
+          (isCellAuto ? ' ln-auto-guess' : '') +
+          '" value="' +
+          esc(val) +
+          '" placeholder="' +
+          esc(f.ph || '') +
+          '"' +
+          (isCellAuto ? ' data-auto-guess="1"' : '') +
+          '>'
+    return '<div class="' + wrapCls + '">' + head + ctrl + chipsFor(f, sec.id) + '</div>'
+  }
 
-  const areaFld = (id, label, val, ph = '', rows = 2) =>
-    '<div class="ln-field"><label for="ln-' +
-    id +
-    '">' +
-    label +
-    '</label><textarea id="ln-' +
-    id +
-    '" class="ln-textarea" rows="' +
-    rows +
-    '" placeholder="' +
-    esc(ph) +
-    '">' +
-    esc(val || '') +
-    '</textarea>' +
-    chipsFor(id) +
-    '</div>'
+  const sectionsHtml = labSchema
+    .map((sec) => {
+      const gridCls =
+        sec.layout === 'grid4' ? 'ln-grid-4' : sec.layout === 'grid2' ? 'ln-grid' : 'ln-stack'
+      const secTools = labFieldEditMode
+        ? '<span class="ln-field-tools">' +
+          btn('lnsecrename:' + sec.id, '改区块名', 'ln-mini-btn', '修改此区块标题') +
+          btn('lnfieldadd:' + sec.id, '＋ 新增字段', 'ln-mini-btn ln-mini-add', '在此区块末尾添加新字段') +
+          '</span>'
+        : ''
+      return (
+        '<div class="ln-card">' +
+        '<div class="ln-card-title ln-sec-head"><span>' +
+        esc(sec.title) +
+        '</span>' +
+        secTools +
+        '</div>' +
+        '<div class="' +
+        gridCls +
+        '">' +
+        (sec.fields.length
+          ? sec.fields.map((f, idx) => renderField(sec, f, idx)).join('')
+          : '<div class="muted" style="font-size:12px">暂无字段，点击右上角「＋ 新增字段」添加。</div>') +
+        '</div></div>'
+      )
+    })
+    .join('')
 
   dialog(
     '实验详情（' + esc(s.name) + ' · 可选）',
-    '<p class="muted" style="margin-top:0">仅用于「组会/实验记录简报 PDF」与个人归档，不影响投稿级干净成图。模板与自定义选项保存在本机浏览器中，换电脑前可点底部「备份资料库」一键打包导出。</p>' +
+    '<p class="muted" style="margin-top:0">仅用于「组会/实验记录简报 PDF」与个人归档，不影响投稿级干净成图。字段结构、模板与快捷选项均全局保存在本机浏览器中，换电脑前可点底部「备份资料库」一键打包导出。</p>' +
       tplBar +
-      '<div class="ln-card"><div class="ln-card-title">① 基本信息</div><div class="ln-grid-4">' +
-      fld('date', '实验日期', ln.date, 'YYYY-MM-DD', 'date') +
-      fld('operator', '实验人', ln.operator, '可选') +
-      fld('cellLine', '细胞系', ln.cellLine || s.cellLine, '如 HEK293T') +
-      fld('genotype', '基因型', ln.genotype, '如 WT / KI') +
-      '</div></div>' +
-      '<div class="ln-card"><div class="ln-card-title">② 实验处理流程（支持多句详细描述）</div><div class="ln-stack">' +
-      areaFld('plating', '铺板 / 铺皿情况', ln.plating, '如 12孔板 5×10⁵/孔 过夜；或 60-mm 皿铺板至 80% 汇合度', 2) +
-      areaFld('stimulation', '刺激与处理条件', ln.stimulation, '如 LPS 100 ng/mL 预刺激 3 h 后，加入 Nigericin 10 μM 处理 45 min', 2) +
-      areaFld('harvesting', '收样 / 裂解与浓缩', ln.harvesting, '如 WCL 使用 RIPA + 蛋白酶抑制剂裂解；上清 SN 经氯仿-甲醇法或 TCA 法沉淀浓缩', 2) +
-      '</div></div>' +
-      '<div class="ln-card"><div class="ln-card-title">③ 电泳、转膜与孵育</div><div class="ln-grid">' +
-      fld('gelSpec', '凝胶规格', ln.gelSpec, '如 10% 15孔 / 17孔 / 21孔 SDS-PAGE') +
-      fld('loading', '上样量', ln.loading, '如 20 μg / 15 μL') +
-      fld('transfer', '转膜条件', ln.transfer, '如 0.22 μm PVDF，300 mA 60 min') +
-      fld('incubation', '一二抗孵育', ln.incubation, '如 5%脱脂奶封闭1h，一抗4℃过夜') +
-      '</div><div style="margin-top:10px">' +
-      areaFld('notes', '补充备注', ln.notes, '条带异常、重复次数、特殊试剂批号等', 2) +
-      '</div></div>' +
+      sectionsHtml +
       '<div class="row" style="margin-top:14px;justify-content:space-between;flex-wrap:wrap;gap:8px">' +
       '<div class="row" style="gap:8px">' +
       btn('clearlabnotes', '一键清空', 'outline', '清空当前弹窗内所有输入内容（需点「保存实验详情」生效）') +
@@ -7716,6 +7990,33 @@ function openLabNotesDialog(draftOverride = null) {
       '</div>',
     true,
   )
+
+  // Auto-select guessed fields on focus; Tab/Enter accepts, typing replaces immediately
+  const dlgEl = $('dialog')
+  if (dlgEl) {
+    dlgEl.querySelectorAll('[data-auto-guess="1"]').forEach((inp) => {
+      const clearGuess = () => {
+        inp.removeAttribute('data-auto-guess')
+        inp.classList.remove('ln-auto-guess')
+        inp.closest('.ln-field')?.querySelector('.ln-guess-tag')?.remove()
+      }
+      inp.addEventListener('focus', () => {
+        if (inp.dataset.autoGuess === '1') {
+          requestAnimationFrame(() => {
+            try { inp.select() } catch {}
+          })
+        }
+      })
+      inp.addEventListener('keydown', (ev) => {
+        if (inp.dataset.autoGuess === '1' && (ev.key === 'Tab' || ev.key === 'Enter')) {
+          clearGuess()
+        }
+      })
+      inp.addEventListener('input', () => {
+        if (inp.dataset.autoGuess === '1') clearGuess()
+      })
+    })
+  }
 }
 
 function syncAntibodyDialogMeta() {
@@ -9215,19 +9516,134 @@ function run(action) {
     }
     return
   }
+  if (a === 'lnfieldtoggle') {
+    const curForm = readOpenLabNotesForm()
+    labFieldEditMode = !labFieldEditMode
+    if (labFieldEditMode) labChipEditMode = false
+    openLabNotesDialog(curForm)
+    return
+  }
+  if (a === 'lnsecrename') {
+    const sec = labSchema.find((x) => x.id === v)
+    if (!sec) return
+    const curForm = readOpenLabNotesForm()
+    const nextTitle = prompt('修改区块标题：', sec.title)
+    if (!nextTitle || !nextTitle.trim()) return
+    sec.title = nextTitle.trim()
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    toast('已更新区块标题')
+    return
+  }
+  if (a === 'lnfieldadd') {
+    const sec = labSchema.find((x) => x.id === v)
+    if (!sec) return
+    const curForm = readOpenLabNotesForm()
+    const label = prompt('输入新字段的小标题（如：质粒瞬转条件 / 药物预处理）：')
+    if (!label || !label.trim()) return
+    const clean = label.trim()
+    const fid = 'custom_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 5)
+    sec.fields.push({
+      id: fid,
+      label: clean,
+      type: sec.layout === 'stack' ? 'textarea' : 'text',
+      ph: '请输入' + clean,
+      rows: 2,
+    })
+    if (!Object.prototype.hasOwnProperty.call(labChips, fid)) {
+      labChips[fid] = []
+      saveLabChips()
+    }
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    toast('已新增字段「' + clean + '」')
+    return
+  }
+  if (a === 'lnfieldrename') {
+    const [secId, fid] = v.split(':')
+    const sec = labSchema.find((x) => x.id === secId)
+    const f = sec?.fields.find((x) => x.id === fid)
+    if (!f) return
+    const curForm = readOpenLabNotesForm()
+    const nextLabel = prompt('修改字段小标题：', f.label)
+    if (!nextLabel || !nextLabel.trim()) return
+    f.label = nextLabel.trim()
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    toast('已将字段改名为「' + f.label + '」')
+    return
+  }
+  if (a === 'lnfieldmove') {
+    const [secId, fid, dirStr] = v.split(':')
+    const dir = Number(dirStr)
+    const sec = labSchema.find((x) => x.id === secId)
+    if (!sec) return
+    const idx = sec.fields.findIndex((x) => x.id === fid)
+    const to = idx + dir
+    if (idx < 0 || to < 0 || to >= sec.fields.length) return
+    const curForm = readOpenLabNotesForm()
+    const [moved] = sec.fields.splice(idx, 1)
+    sec.fields.splice(to, 0, moved)
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    return
+  }
+  if (a === 'lnfieldtype') {
+    const [secId, fid] = v.split(':')
+    const sec = labSchema.find((x) => x.id === secId)
+    const f = sec?.fields.find((x) => x.id === fid)
+    if (!f || f.type === 'date') return
+    const curForm = readOpenLabNotesForm()
+    f.type = f.type === 'textarea' ? 'text' : 'textarea'
+    f.fullWidth = f.type === 'textarea' && sec.layout === 'grid2'
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    return
+  }
+  if (a === 'lnfielddel') {
+    const [secId, fid] = v.split(':')
+    const sec = labSchema.find((x) => x.id === secId)
+    const idx = sec ? sec.fields.findIndex((x) => x.id === fid) : -1
+    if (!sec || idx < 0) return
+    const curForm = readOpenLabNotesForm()
+    const [rm] = sec.fields.splice(idx, 1)
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    toast('已移除字段「' + rm.label + '」（可随时点「恢复默认字段」找回）')
+    return
+  }
+  if (a === 'lnschemapreset') {
+    const curForm = readOpenLabNotesForm()
+    labSchema = cloneLabSchemaPreset(v)
+    saveLabSchema()
+    openLabNotesDialog(curForm)
+    toast('已切换字段结构预设')
+    return
+  }
+  if (a === 'lnschemareset') {
+    const curForm = readOpenLabNotesForm()
+    labSchema = cloneLabSchemaPreset('default')
+    saveLabSchema()
+    labFieldEditMode = false
+    openLabNotesDialog(curForm)
+    toast('已恢复默认实验详情字段结构')
+    return
+  }
   if (a === 'lnchiptoggle') {
     const curForm = readOpenLabNotesForm()
     labChipEditMode = !labChipEditMode
+    if (labChipEditMode) labFieldEditMode = false
     openLabNotesDialog(curForm)
     return
   }
   if (a === 'lnchipadd') {
     const fid = v
-    if (!Object.prototype.hasOwnProperty.call(labChips, fid)) return
+    if (!fid) return
     const curForm = readOpenLabNotesForm()
     const text = prompt('输入新的常用快捷选项：')
     if (!text || !text.trim()) return
     const clean = text.trim()
+    if (!Array.isArray(labChips[fid])) labChips[fid] = []
     if (!labChips[fid].includes(clean)) {
       labChips[fid].push(clean)
       saveLabChips()
@@ -9257,26 +9673,16 @@ function run(action) {
     return
   }
   if (a === 'savelabtpl') {
-    const name = prompt('请输入模板名称（如：iBMDM 焦亡常规流程）')
+    const name = prompt('请输入模板名称（如：293T 瞬转 Co-IP 流程）')
     if (!name || !name.trim()) return
-    const fields = [
-      'operator',
-      'cellLine',
-      'genotype',
-      'plating',
-      'stimulation',
-      'harvesting',
-      'gelSpec',
-      'loading',
-      'transfer',
-      'incubation',
-      'notes',
-    ]
     const data = {}
-    for (const k of fields) data[k] = ($('#ln-' + k)?.value || '').trim()
+    for (const f of allLabSchemaFields()) {
+      if (f.id === 'date') continue
+      data[f.id] = ($('#ln-' + f.id)?.value || '').trim()
+    }
     labTemplates.unshift({ name: name.trim(), data })
     saveLabTemplates()
-    openLabNotesDialog()
+    openLabNotesDialog(readOpenLabNotesForm())
     toast('已保存个人实验模板「' + name.trim() + '」')
     return
   }
@@ -9286,7 +9692,11 @@ function run(action) {
     if (!tpl) return toast('请先在下拉框选择一个模板')
     for (const [k, val] of Object.entries(tpl.data || {})) {
       const inp = $('#ln-' + k)
-      if (inp && val) inp.value = val
+      if (inp && val) {
+        inp.value = val
+        inp.removeAttribute('data-auto-guess')
+        inp.classList.remove('ln-auto-guess')
+      }
     }
     toast('已套用模板「' + tpl.name + '」')
     return
@@ -9296,28 +9706,19 @@ function run(action) {
     if (!Number.isInteger(idx) || !labTemplates[idx]) return toast('请先选择要删除的模板')
     const [rm] = labTemplates.splice(idx, 1)
     saveLabTemplates()
-    openLabNotesDialog()
+    openLabNotesDialog(readOpenLabNotesForm())
     toast('已删除模板「' + rm.name + '」')
     return
   }
   if (a === 'clearlabnotes') {
-    const fields = [
-      'date',
-      'operator',
-      'cellLine',
-      'genotype',
-      'plating',
-      'stimulation',
-      'harvesting',
-      'gelSpec',
-      'loading',
-      'transfer',
-      'incubation',
-      'notes',
-    ]
-    for (const k of fields) {
-      const el = $('#ln-' + k)
-      if (el) el.value = ''
+    for (const f of allLabSchemaFields()) {
+      const el = $('#ln-' + f.id)
+      if (el) {
+        el.value = ''
+        el.removeAttribute('data-auto-guess')
+        el.classList.remove('ln-auto-guess')
+        el.closest('.ln-field')?.querySelector('.ln-guess-tag')?.remove()
+      }
     }
     toast('已清空当前表单（点「保存实验详情」生效，或点「取消」放弃）')
     return
@@ -9327,27 +9728,43 @@ function run(action) {
     const blocks = []
     blocks.push('【实验记录 · ' + (s.name || 'Panel') + '】')
 
-    const basic = []
-    if (val('date')) basic.push('实验日期 ' + val('date'))
-    if (val('operator')) basic.push('实验人 ' + val('operator'))
-    if (val('cellLine')) basic.push('细胞系 ' + val('cellLine'))
-    if (val('genotype')) basic.push('基因型 ' + val('genotype'))
-    if (basic.length) blocks.push('基本信息：' + basic.join('｜'))
-
-    const proc = []
-    if (val('plating')) proc.push('铺板 / 铺皿情况：' + val('plating'))
-    if (val('stimulation')) proc.push('刺激与处理条件：' + val('stimulation'))
-    if (val('harvesting')) proc.push('收样 / 裂解与浓缩：' + val('harvesting'))
-    if (proc.length) blocks.push('实验处理流程：\n' + proc.join('\n'))
-
-    const wb = []
-    if (val('gelSpec')) wb.push('凝胶规格：' + val('gelSpec'))
-    if (val('loading')) wb.push('上样量：' + val('loading'))
-    if (val('transfer')) wb.push('转膜条件：' + val('transfer'))
-    if (val('incubation')) wb.push('一二抗孵育：' + val('incubation'))
-    if (wb.length) blocks.push('电泳、转膜与孵育：\n' + wb.join('；') + '。')
-
-    if (val('notes')) blocks.push('补充备注：\n' + val('notes'))
+    for (const sec of labSchema) {
+      const cleanSecTitle = String(sec.title || '')
+        .replace(/^[①②③④⑤⑥⑦⑧⑨⑩\d\.\s]+/, '')
+        .replace(/（支持多句详细描述）/, '')
+        .trim()
+      const filled = sec.fields
+        .map((f) => ({ label: f.label, type: f.type, text: val(f.id) }))
+        .filter((x) => x.text)
+      if (!filled.length) continue
+      if (sec.layout === 'grid4') {
+        blocks.push(
+          (cleanSecTitle || '基本信息') +
+            '：' +
+            filled.map((x) => x.label + ' ' + x.text).join('｜'),
+        )
+      } else if (sec.layout === 'grid2') {
+        const inlineItems = filled.filter((x) => x.type !== 'textarea')
+        const longItems = filled.filter((x) => x.type === 'textarea')
+        if (inlineItems.length) {
+          blocks.push(
+            (cleanSecTitle || '实验参数') +
+              '：\n' +
+              inlineItems.map((x) => x.label + '：' + x.text).join('；') +
+              '。',
+          )
+        }
+        for (const it of longItems) {
+          blocks.push(it.label + '：\n' + it.text)
+        }
+      } else {
+        blocks.push(
+          (cleanSecTitle || '实验流程') +
+            '：\n' +
+            filled.map((x) => x.label + '：' + x.text).join('\n'),
+        )
+      }
+    }
 
     if (blocks.length <= 1) return toast('当前还没有可复制的内容，请先填写实验详情')
     const text = blocks.join('\n\n')
@@ -9375,22 +9792,16 @@ function run(action) {
   if (a === 'savelabnotes') {
     s._userSetLabDate = true
     saveState()
-    const fields = [
-      'date',
-      'operator',
-      'cellLine',
-      'genotype',
-      'plating',
-      'stimulation',
-      'harvesting',
-      'gelSpec',
-      'loading',
-      'transfer',
-      'incubation',
-      'notes',
-    ]
-    const next = defaultLabNotes()
-    for (const k of fields) next[k] = ($('#ln-' + k)?.value || '').trim()
+    const next = { ...defaultLabNotes(), ...(s.labNotes || {}) }
+    for (const f of allLabSchemaFields()) {
+      next[f.id] = ($('#ln-' + f.id)?.value || '').trim()
+    }
+    next._schema = labSchema.map((sec) => ({
+      id: sec.id,
+      title: sec.title,
+      layout: sec.layout,
+      fields: sec.fields.map((f) => ({ id: f.id, label: f.label, type: f.type })),
+    }))
     s.labNotes = next
     if (next.cellLine && !s.cellLine) s.cellLine = next.cellLine
     $('dialog').close()
@@ -13030,6 +13441,7 @@ async function exportPersonalLibraryBackup() {
       antibodies,
       labTemplates,
       labChips,
+      labSchema,
       prefs,
       archiveTree,
       archiveEntries: entries,
@@ -13078,12 +13490,16 @@ async function importPersonalLibraryBackup(file) {
     saveLabTemplates()
   }
   if (data.labChips && typeof data.labChips === 'object') {
-    for (const k of Object.keys(labChips)) {
-      if (Array.isArray(data.labChips[k])) {
-        labChips[k] = Array.from(new Set([...(labChips[k] || []), ...data.labChips[k]]))
+    for (const [k, arr] of Object.entries(data.labChips)) {
+      if (Array.isArray(arr)) {
+        labChips[k] = Array.from(new Set([...(labChips[k] || []), ...arr]))
       }
     }
     saveLabChips()
+  }
+  if (Array.isArray(data.labSchema) && data.labSchema.length) {
+    labSchema = data.labSchema
+    saveLabSchema()
   }
   if (data.prefs && typeof data.prefs === 'object') {
     if (Array.isArray(data.prefs.groups)) {

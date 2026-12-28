@@ -1806,19 +1806,43 @@ export async function labReportPdf(panel, sc, antibodies = []) {
     color: rgb(0.2, 0.38, 0.92),
   })
 
-  const fields = [
-    ['实验日期 / 实验人', [ln.date, ln.operator].filter(Boolean).join(' · ')],
-    [
-      '细胞系 / 基因型',
-      [ln.cellLine || richTextPlain(panel.cellLine), ln.genotype].filter(Boolean).join(' · '),
-    ],
-    ['铺板 / 铺皿情况', ln.plating],
-    ['刺激与处理条件', ln.stimulation],
-    ['收样 / 裂解与浓缩', ln.harvesting],
-    ['凝胶与上样', [ln.gelSpec, ln.loading].filter(Boolean).join(' · ')],
-    ['转膜与抗体孵育', [ln.transfer, ln.incubation].filter(Boolean).join(' · ')],
-    ['实验备注', ln.notes],
-  ].filter(([, v]) => v && String(v).trim())
+  let fields = []
+  if (Array.isArray(ln._schema) && ln._schema.length) {
+    for (const sec of ln._schema) {
+      if (!sec || !Array.isArray(sec.fields)) continue
+      if (sec.layout === 'grid4') {
+        const parts = sec.fields
+          .map((f) => {
+            const v = f.id === 'cellLine' ? ln.cellLine || richTextPlain(panel.cellLine) : ln[f.id]
+            return v && String(v).trim() ? f.label + ' ' + String(v).trim() : ''
+          })
+          .filter(Boolean)
+        if (parts.length) {
+          const secName = String(sec.title || '基本信息').replace(/^[①②③④⑤⑥⑦⑧⑨⑩\d\.\s]+/, '').trim()
+          fields.push([secName || '基本信息', parts.join(' · ')])
+        }
+      } else {
+        for (const f of sec.fields) {
+          const v = f.id === 'cellLine' ? ln.cellLine || richTextPlain(panel.cellLine) : ln[f.id]
+          if (v && String(v).trim()) fields.push([f.label, String(v).trim()])
+        }
+      }
+    }
+  } else {
+    fields = [
+      ['实验日期 / 实验人', [ln.date, ln.operator].filter(Boolean).join(' · ')],
+      [
+        '细胞系 / 基因型',
+        [ln.cellLine || richTextPlain(panel.cellLine), ln.genotype].filter(Boolean).join(' · '),
+      ],
+      ['铺板 / 铺皿情况', ln.plating],
+      ['刺激与处理条件', ln.stimulation],
+      ['收样 / 裂解与浓缩', ln.harvesting],
+      ['凝胶与上样', [ln.gelSpec, ln.loading].filter(Boolean).join(' · ')],
+      ['转膜与抗体孵育', [ln.transfer, ln.incubation].filter(Boolean).join(' · ')],
+      ['实验备注', ln.notes],
+    ].filter(([, v]) => v && String(v).trim())
+  }
 
   let curY = 776
   if (!fields.length) {
