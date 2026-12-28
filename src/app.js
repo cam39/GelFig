@@ -2088,7 +2088,7 @@ function runMultiBandCheck() {
 
 function runDraftAnalysis({ keepBox = false, keepExclusions = false } = {}) {
   const { eclData, mergeData, leveling, membraneIndex, intervalIndex } = draft
-  const isLC = !!(draft.f && isLoadingControlName(nameOf(draft.f)))
+  const isLC = !!(draft.f && isLoadingControlName(draft.label || draft.f.label || draft.f.name || ''))
   const res = analyzePair(eclData, mergeData, {
     leveling,
     membraneIndex,
