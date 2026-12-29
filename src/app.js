@@ -439,6 +439,9 @@ function loadPrefs() {
           parsed.proteinMap && typeof parsed.proteinMap === 'object'
             ? { ...DEFAULT_PROTEIN_MAP, ...parsed.proteinMap }
             : { ...DEFAULT_PROTEIN_MAP },
+        ignoreTags: Array.isArray(parsed.ignoreTags)
+          ? Array.from(new Set(parsed.ignoreTags.map((x) => String(x || '').trim()).filter(Boolean)))
+          : [],
         autoNormalize: parsed.autoNormalize !== false,
         palette: COLOR_PALETTES[parsed.palette] ? parsed.palette : 'okabe',
         dotSyncColor: parsed.dotSyncColor !== false,
@@ -457,6 +460,7 @@ function loadPrefs() {
     groups: [...DEFAULT_GROUPS],
     groupMap: { ...DEFAULT_GROUP_MAP },
     proteinMap: { ...DEFAULT_PROTEIN_MAP },
+    ignoreTags: [],
     autoNormalize: true,
     palette: 'okabe',
     dotSyncColor: true,
@@ -1405,7 +1409,7 @@ async function ingest(
       if (!existing) {
         const img = decode(buf),
           { w, h } = img,
-          info = parse(file.name, path)
+          info = parse(file.name, path, prefs.ignoreTags)
         if (prefs.autoNormalize) {
           info.label = normalizeProteinName(info.label, prefs.proteinMap).normalized
           info.group = normalizeGroupName(info.group, prefs.groupMap).normalized
@@ -1889,13 +1893,21 @@ function buildLibraryCardsHtml(allFamilies, pFiles, effectiveFilter, query) {
           )
         : tag('未作图')
     const isCollapsed = libCollapsed.has(first.family)
+    const sharedNote = first.noteTag && g.every((x) => x.noteTag === first.noteTag) ? first.noteTag : ''
     body +=
       '<div class="card' +
       (fam.trashed ? ' card-trashed' : fam.done ? ' card-done' : '') +
       '"><div class="lineup lib-card-head" data-act="libtoggle:' +
       esc(first.family) +
       '">' +
-      row('<b>' + esc(first.label) + '</b>' + tag(esc(first.group || '未分组'), 'blue') + doneBadge) +
+      row(
+        '<b>' +
+          esc(first.label) +
+          '</b>' +
+          tag(esc(first.group || '未分组'), 'blue') +
+          (sharedNote ? tag(esc(sharedNote), 'amber') : '') +
+          doneBadge,
+      ) +
       row(
         tag(g.length + ' 次曝光') +
           btn(
@@ -1930,7 +1942,8 @@ function buildLibraryCardsHtml(allFamilies, pFiles, effectiveFilter, query) {
               '">' +
               (used ? '✓ ' : '') +
               esc(f.exposure) +
-              (f.noteTag ? ' · ' + esc(f.noteTag) : '') +
+              (f.repeatIndex ? ' · #' + f.repeatIndex : '') +
+              (f.noteTag && !sharedNote ? ' · ' + esc(f.noteTag) : '') +
               '</button>'
             )
           })
@@ -1940,23 +1953,25 @@ function buildLibraryCardsHtml(allFamilies, pFiles, effectiveFilter, query) {
       body += '<small class="path">' + esc(first.path) + '</small>'
       for (const f of g) {
         const { auto, options } = match(f, pFiles),
-          used = s.rows.some((r) => r.raw === f.id)
+          used = s.rows.some((r) => r.raw === f.id),
+          isDupWarn = (auto?.copy && !auto?.repeatIndex) || (f.copy && !f.repeatIndex)
         body += btn(
           'open:' + files.indexOf(f),
           '<span class="preview"><img src="' +
             f.thumb +
             '"></span><span class="info"><span class="row">' +
             esc(f.exposure) +
-            (f.noteTag ? tag(esc(f.noteTag), 'amber') : '') +
+            (f.repeatIndex ? ' · #' + f.repeatIndex : '') +
+            (f.noteTag && !sharedNote ? tag(esc(f.noteTag), 'amber') : '') +
             tag(
               auto
-                ? auto.copy || f.copy
+                ? isDupWarn
                   ? '副本待核对'
                   : 'Merge 候选'
                 : options.length
                   ? '多张候选'
                   : '未配对',
-              auto && !auto.copy && !f.copy ? 'blue' : 'amber',
+              auto && !isDupWarn ? 'blue' : 'amber',
             ) +
             (used ? tag('✓ 已加入组图', 'green') : '') +
             '</span><small>' +
@@ -5674,7 +5689,10 @@ function compose() {
           pick(
             'rswitchExp',
             '切换同膜曝光',
-            siblingExps.map((x) => [files.indexOf(x), x.exposure + (x.copy ? ' (副本)' : '')]),
+            siblingExps.map((x) => [
+              files.indexOf(x),
+              x.exposure + (x.repeatIndex ? ' · #' + x.repeatIndex : x.copy ? ' (副本)' : ''),
+            ]),
             files.indexOf(curFile),
           ),
         )
@@ -8451,6 +8469,25 @@ function openDictDialog() {
       btn('adddictprot', '添加', 'primary') +
       '</div><div class="dict-map-list">' +
       protRows +
+      '</div></div>' +
+      '<div class="dict-sec" style="margin-top:14px"><b>文件名忽略后缀词（不作为蛋白名）</b>' +
+      '<small style="display:block;margin-top:4px;color:var(--muted)">已内置：cut / new / re / repeat / trim / crop / short / long / 裁膜 / 重曝 等，下面可补充你的自定义后缀：</small>' +
+      '<div class="dict-pills" style="margin-top:6px">' +
+      ((prefs.ignoreTags || []).length
+        ? prefs.ignoreTags
+            .map(
+              (t) =>
+                '<span class="dict-pill">' +
+                esc(t) +
+                '<button data-act="deldictignore:' +
+                encodeURIComponent(t) +
+                '" title="移除">×</button></span>',
+            )
+            .join('')
+        : '<span style="font-size:12px;color:var(--muted)">暂无自定义忽略词</span>') +
+      '</div><div class="row" style="margin-top:8px">' +
+      '<input id="new-dict-ignore" type="text" class="txt" placeholder="新增忽略词，如 wash / strip2 / reblot" style="flex:1">' +
+      btn('adddictignore', '添加', 'primary') +
       '</div></div>',
     true,
   )
@@ -10498,6 +10535,36 @@ function run(action) {
     delete prefs.proteinMap[v]
     savePrefs()
     openDictDialog()
+    return
+  }
+  if (a === 'adddictignore') {
+    const tok = ($('#new-dict-ignore')?.value || '').trim()
+    if (tok) {
+      prefs.ignoreTags = Array.from(new Set([...(prefs.ignoreTags || []), tok]))
+      savePrefs()
+      for (const f of files) {
+        const reparsed = parse(f.file.name, f.path, prefs.ignoreTags)
+        f.label = prefs.autoNormalize ? normalizeProteinName(reparsed.label, prefs.proteinMap).normalized : reparsed.label
+        f.noteTag = reparsed.noteTag
+        f.repeatIndex = reparsed.repeatIndex
+      }
+      openDictDialog()
+      render()
+    }
+    return
+  }
+  if (a === 'deldictignore') {
+    const tok = decodeURIComponent(v || '')
+    prefs.ignoreTags = (prefs.ignoreTags || []).filter((x) => x !== tok)
+    savePrefs()
+    for (const f of files) {
+      const reparsed = parse(f.file.name, f.path, prefs.ignoreTags)
+      f.label = prefs.autoNormalize ? normalizeProteinName(reparsed.label, prefs.proteinMap).normalized : reparsed.label
+      f.noteTag = reparsed.noteTag
+      f.repeatIndex = reparsed.repeatIndex
+    }
+    openDictDialog()
+    render()
     return
   }
   if (a === 'libfilter') {

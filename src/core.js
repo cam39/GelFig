@@ -104,32 +104,116 @@ export function normalizeGroupName(group, customGroupMap = {}) {
 
 export const APP_VERSION = '1.0.4'
 
-export function parse(name, path = '') {
+// Built-in non-protein remark / membrane-state / ECL substrate suffixes (stripped before/after exposure into noteTag).
+export const DEFAULT_IGNORE_TAGS = [
+  'cut',
+  'recut',
+  'trim',
+  'crop',
+  'new',
+  'old',
+  're',
+  'repeat',
+  'redo',
+  'again',
+  'test',
+  'check',
+  'short',
+  'long',
+  'high',
+  'low',
+  'dark',
+  'light',
+  'bright',
+  'over',
+  'best',
+  'final',
+  'ok',
+  'good',
+  'bad',
+  'vigorous',
+  'femto',
+  'pico',
+  'super',
+  'ultra',
+  'west',
+  'plus',
+  'max',
+  '强发光',
+  '超敏',
+  '高敏',
+  '裁膜',
+  '剪膜',
+  '重曝',
+  '新',
+  '旧',
+]
+
+export function parse(name, path = '', customIgnoreTags = []) {
   const clean = name
     .normalize('NFKC')
     .replace(/\.tiff?$/i, '')
     .trim()
-  const mergeRe =
-    /(?:^|[\s_-])merge(?=(?:[\s_-]+(?:new|re|repeat|redo|old|test|v\d+|\d+(?:st|nd|rd|th)))*\s*(?:\(\d+\)|\d+)?$)/i
+  const ignoreSet = new Set(
+    [...DEFAULT_IGNORE_TAGS, ...(Array.isArray(customIgnoreTags) ? customIgnoreTags : [])]
+      .map((s) => String(s || '').trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const isIgnoreTok = (tok) => {
+    const t = String(tok || '').trim().toLowerCase()
+    return Boolean(t && (ignoreSet.has(t) || /^(?:v\d+|\d+(?:st|nd|rd|th))$/i.test(t)))
+  }
+  const mergeRe = /(?:^|[\s_-])merge(?=(?:[\s_-]+[^\s_-]+){0,3}\s*(?:\(\d+\)|\d+)?$)/i
   const merge = mergeRe.test(clean)
   const base = clean
     .replace(mergeRe, '')
     .replace(/\s*\(\d+\)$/, '')
     .trim()
-  // Strip trailing re-exposure / remark tags (e.g. "new", "repeat", "re", "v2") before matching exposure
-  const noteTags = []
+  // Recognize common molecular biology tags, loading controls & signaling proteins (prefer rightmost match)
+  const bioMatchRe =
+    /(?:^|[\s,;_])((?:p-|phospho-|cl-|cleaved[\s-]|pro-|K48-|K63-)?(?:Strep-HRP|Strep|V5|Flag|HA|Myc|c-Myc|His|6xHis|GST|e?GFP|RFP|mCherry|MBP|SUMO|Ubiquitin|Ub|GAPDH|β-Actin|beta-Actin|Actin|α-Tubulin|alpha-Tubulin|Tubulin|Vinculin|Lamin[\s-]?B1|Histone[\s-]?H3|HSP90|NLRP3|NLRC4|AIM2|ASC|Caspase-?1|Casp-?1|Casp1|Caspase-?3|Casp-?3|Casp3|Caspase-?8|GSDMD|GSDME|IL-?1β|IL-?1b|IL1B|p65|IκBα|IkBa|ERK1\/2|ERK|AKT|STAT3|STAT1|JNK|p38|LC3B|LC3|p62|SQSTM1|PARP|p53|STING|TBK1|IRF3|NEK7|mTOR|AMPK|Catalase|SOD2|Tom20|Calnexin|PDI|Bax|Bcl-?2))(?=$|[\s,;_])/gi
+  // Strip trailing re-exposure / remark / ECL substrate tags (e.g. "new", "repeat", "cut", "vigorous", "v2") after exposure
+  const postNoteTags = []
   let baseCore = base
-  const trailNoteRe = /[\s_-]+(new|re|repeat|redo|old|test|v\d+|\d+(?:st|nd|rd|th))$/i
-  let nm
-  while ((nm = baseCore.match(trailNoteRe))) {
-    noteTags.unshift(nm[1])
-    baseCore = baseCore.slice(0, nm.index).trim()
+  while (true) {
+    const nm = baseCore.match(/[\s_-]+([^\s_-]+)$/)
+    if (!nm || !isIgnoreTok(nm[1])) break
+    const rest = baseCore.slice(0, nm.index).trim()
+    if (!rest) break
+    postNoteTags.unshift(nm[1])
+    baseCore = rest
   }
-  const noteTag = noteTags.join(' ')
-  // Support trailing copy digit after exposure, e.g. "Casp1 60s 2" or "Casp1 60s"
-  const exp = baseCore.match(/(?:^|[\s_-])(\d+(?:\.\d+)?)\s*(ms|s|sec)(?:\s+(\d+))?$/i)
-  const prefix = exp ? baseCore.slice(0, exp.index) : baseCore
-  const hasTrailingCopyNum = Boolean(exp && exp[3])
+  // Support trailing repeat exposure digit after exposure, e.g. "Casp1 60s 2" or "Casp1 60s"
+  let exp = baseCore.match(/(?:^|[\s_-])(\d+(?:\.\d+)?)\s*(ms|s|sec)(?:\s+(\d+))?$/i)
+  let expIndex = exp ? exp.index : -1
+  let repeatIndex = exp && exp[3] ? Number(exp[3]) : null
+  // Structural fallback: if an arbitrary reagent/brand/remark suffix (1-3 non-protein tokens, e.g. "TanonECL") follows exposure
+  if (!exp) {
+    const allExpRe = /(?:^|[\s_-])(\d+(?:\.\d+)?)\s*(ms|s|sec)(?=$|[\s_-])/gi
+    let lastExp = null
+    let em
+    while ((em = allExpRe.exec(baseCore))) lastExp = em
+    if (lastExp) {
+      const tail = baseCore.slice(lastExp.index + lastExp[0].length).trim()
+      const tailTokens = tail ? tail.split(/[\s_-]+/).filter(Boolean) : []
+      bioMatchRe.lastIndex = 0
+      const tailHasBio = bioMatchRe.test(tail)
+      bioMatchRe.lastIndex = 0
+      const tailHasGroup = /\b(?:input|wcl|lysate|lys\.?|ip|sn|sup\.?)\b/i.test(tail)
+      if (tailTokens.length >= 1 && tailTokens.length <= 3 && !tailHasBio && !tailHasGroup) {
+        exp = lastExp
+        expIndex = lastExp.index
+        const extraNotes = []
+        for (const tok of tailTokens) {
+          if (/^\d+$/.test(tok) && repeatIndex === null) repeatIndex = Number(tok)
+          else extraNotes.push(tok)
+        }
+        if (extraNotes.length) postNoteTags.unshift(...extraNotes)
+      }
+    }
+  }
+  const prefix = exp ? baseCore.slice(0, expIndex) : baseCore
+  const hasTrailingCopyNum = Boolean(repeatIndex)
   // Remove balanced strip annotations including vendor names in nested parentheses.
   const title = prefix
     .replace(/\(strip\s+(?:[^()]|\([^()]*\))*\)/gi, ' ')
@@ -152,16 +236,24 @@ export function parse(name, path = '') {
     .replace(/\binput\b/gi, '')
     .replace(/\s*[\[(][^\])]*[\])]\s*$/, '')
     .trim()
+  // Strip trailing membrane-state / re-exposure remark words BEFORE exposure (e.g. "GSDMD cut 10s", "K63 new cut 3s")
+  const preNoteTags = []
+  while (true) {
+    const pm = labelSrc.match(/(?:^|[\s_-]+)([^\s_-]+)$/)
+    if (!pm || !isIgnoreTok(pm[1])) break
+    const rest = labelSrc.slice(0, pm.index).trim()
+    if (!rest) break
+    preNoteTags.unshift(pm[1])
+    labelSrc = rest
+  }
   // Strip trailing generic tag/antibody descriptors when preceded by a real protein/tag token (e.g. "V5 tag" -> "V5")
   const strippedTrail = labelSrc
     .replace(/(?:\s+|-)(?:tags?|ab|antibody|blot|wb|ecl)$/i, '')
     .trim()
   if (strippedTrail) labelSrc = strippedTrail
-  // Recognize common molecular biology tags, loading controls & signaling proteins (prefer rightmost match)
-  const bioMatchRe =
-    /(?:^|[\s,;_])((?:p-|phospho-|cl-|cleaved[\s-]|pro-|K48-|K63-)?(?:Strep-HRP|Strep|V5|Flag|HA|Myc|c-Myc|His|6xHis|GST|e?GFP|RFP|mCherry|MBP|SUMO|Ubiquitin|Ub|GAPDH|β-Actin|beta-Actin|Actin|α-Tubulin|alpha-Tubulin|Tubulin|Vinculin|Lamin[\s-]?B1|Histone[\s-]?H3|HSP90|NLRP3|NLRC4|AIM2|ASC|Caspase-?1|Casp-?1|Casp1|Caspase-?3|Casp-?3|Casp3|Caspase-?8|GSDMD|GSDME|IL-?1β|IL-?1b|IL1B|p65|IκBα|IkBa|ERK1\/2|ERK|AKT|STAT3|STAT1|JNK|p38|LC3B|LC3|p62|SQSTM1|PARP|p53|STING|TBK1|IRF3|NEK7|mTOR|AMPK|Catalase|SOD2|Tom20|Calnexin|PDI|Bax|Bcl-?2))(?=$|[\s,;_])/gi
   let bioHit = ''
   let bm
+  bioMatchRe.lastIndex = 0
   while ((bm = bioMatchRe.exec(labelSrc))) {
     bioHit = bm[1].trim()
   }
@@ -177,14 +269,26 @@ export function parse(name, path = '') {
       label = bioCanon
     }
   }
+  const combinedNotes = []
+  const seenNotes = new Set()
+  for (const t of [...preNoteTags, ...postNoteTags]) {
+    const k = t.toLowerCase()
+    if (!seenNotes.has(k)) {
+      seenNotes.add(k)
+      combinedNotes.push(t)
+    }
+  }
+  const noteTag = combinedNotes.join(' ')
+  const postFamilySuffix = postNoteTags.length ? '|' + postNoteTags.join(' ') : ''
   const key = (path + '|' + base).replace(/\s+/g, ' ').toLowerCase()
   return {
     merge,
     key,
-    family: (path + '|' + prefix).toLowerCase(),
+    family: (path + '|' + prefix + postFamilySuffix).toLowerCase(),
     label,
     group,
     noteTag,
+    repeatIndex,
     copy: /\(\d+\)$/.test(clean) || hasTrailingCopyNum,
     exposure: exp ? exp[1] + ' ' + exp[2] : '未标曝光',
   }
@@ -406,6 +510,16 @@ export const DEFAULT_PROTEIN_MAP = {
   ha: 'HA',
   gfp: 'GFP',
   ub: 'Ub',
+  k63: 'K63-Ub',
+  'k63-ub': 'K63-Ub',
+  k48: 'K48-Ub',
+  'k48-ub': 'K48-Ub',
+  m1: 'M1-Ub',
+  'm1-ub': 'M1-Ub',
+  k11: 'K11-Ub',
+  k27: 'K27-Ub',
+  k29: 'K29-Ub',
+  k33: 'K33-Ub',
 }
 
 export function normalizeProteinName(name, customMap = {}) {

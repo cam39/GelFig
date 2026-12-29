@@ -1998,6 +1998,61 @@ test('marker presets catalog, ladder parser & user default persistence', () => {
   assert.ok(appSrc.includes('prefs.cropWheelZoom'), 'Crop wheel zoom preference must persist in prefs')
 })
 
+test('smart filename parsing strips pre-exposure remark tags (cut/new), normalizes K63/K48, and tracks repeatIndex', () => {
+  const g1 = parse('20251005 Cell lys GSDMD 10s 2.Tif')
+  assert.equal(g1.label, 'GSDMD')
+  assert.equal(g1.group, 'WCL')
+  assert.equal(g1.exposure, '10 s')
+  assert.equal(g1.repeatIndex, 2)
+  assert.equal(g1.noteTag, '')
+
+  const g2 = parse('20251005 Cell lys GSDMD cut 10s 2.Tif')
+  const g2m = parse('20251005 Cell lys GSDMD cut 10s 2 MERGE.Tif')
+  assert.equal(g2.label, 'GSDMD')
+  assert.equal(g2.noteTag, 'cut')
+  assert.equal(g2.repeatIndex, 2)
+  assert.notEqual(g2.family, g1.family, 'cut membrane stays in its own physical family (Option A)')
+  assert.equal(g2.key, g2m.key, 'cut repeat exposure still pairs 1-to-1 with its own MERGE')
+
+  const n1 = parse('20251205 Cell sup NLRP3 cut 10s.Tif')
+  assert.equal(n1.label, 'NLRP3')
+  assert.equal(n1.group, 'SN')
+  assert.equal(n1.noteTag, 'cut')
+
+  const k1 = parse('20251122 Cell N3IP K63 new cut 3s.Tif')
+  assert.equal(k1.label, 'K63')
+  assert.equal(normalizeProteinName(k1.label).normalized, 'K63-Ub')
+  assert.equal(k1.group, 'IP: NLRP3')
+  assert.equal(k1.noteTag, 'new cut')
+
+  const custom = parse('20251122 Cell WCL ASC wash 15s.Tif', '', ['wash'])
+  assert.equal(custom.label, 'ASC')
+  assert.equal(custom.noteTag, 'wash')
+
+  // Post-exposure ECL substrate / brand suffix (e.g. vigorous, arbitrary TanonECL) groups into one protein card
+  const v1 = parse('20251103 Cell N3IP (strip Strep-HRP) NLRP3 3s vigorous.Tif')
+  const v2 = parse('20251103 Cell N3IP (strip Strep-HRP) NLRP3 30s vigorous.Tif')
+  const v1m = parse('20251103 Cell N3IP (strip Strep-HRP) NLRP3 3s vigorous MERGE.Tif')
+  const vPlain = parse('20251103 Cell N3IP (strip Strep-HRP) NLRP3 3s.Tif')
+  assert.equal(v1.label, 'NLRP3')
+  assert.equal(v1.group, 'IP: NLRP3')
+  assert.equal(v1.exposure, '3 s')
+  assert.equal(v1.noteTag, 'vigorous')
+  assert.equal(v2.label, 'NLRP3')
+  assert.equal(v2.exposure, '30 s')
+  assert.equal(v1.family, v2.family, '3s vigorous and 30s vigorous must merge into one NLRP3 card')
+  assert.notEqual(v1.family, vPlain.family, 'vigorous run stays separate from standard ECL run')
+  assert.equal(v1m.merge, true)
+  assert.equal(match(v1, [v1, v2, v1m]).auto, v1m)
+
+  const u1 = parse('20251103 Cell WCL GSDMD 5s TanonECL.Tif')
+  const u2 = parse('20251103 Cell WCL GSDMD 20s TanonECL.Tif')
+  assert.equal(u1.label, 'GSDMD')
+  assert.equal(u1.exposure, '5 s')
+  assert.equal(u1.noteTag, 'TanonECL')
+  assert.equal(u1.family, u2.family, 'arbitrary unknown post-exposure ECL brand must still group into one protein card')
+})
+
 if (process.env.GF_TEST_DATA)
   test('local TIFF sequence · 80 reads', async () => {
     const path = process.env.GF_TEST_DATA
