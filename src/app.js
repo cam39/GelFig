@@ -53,6 +53,7 @@ import {
   identityLeveling,
   computeLeveling,
   isLeveled,
+  rotateImage180,
   forwardPoint,
   inversePoint,
   cropBoxToOrigPolygon,
@@ -80,6 +81,7 @@ import {
   panelPdf,
   panelPng,
   panelTiff,
+  encodeTiffGray8,
   panelPsd,
   computeMembraneViewBox,
   sourcesNature,
@@ -2731,7 +2733,7 @@ async function switchDraftExposure(newFileIdx) {
   draft.m = keepM
   draft.mergeData = newMergeData
   if (!sameDim) {
-    draft.leveling = identityLeveling(newF.w, newF.h)
+    draft.leveling = computeLeveling(newF.w, newF.h, null, null, 0, !!draft.leveling?.rot180)
     draft.box = null
     draft.exclusions = null
     draft.markers = []
@@ -2766,7 +2768,14 @@ function dual() {
           row(
             (i ? 'Merge · 对照图' : 'ECL · 化学发光') +
               (isLeveled(leveling)
-                ? tag('已调平 ' + leveling.angleDeg.toFixed(2) + '°', 'blue')
+                ? tag(
+                    leveling.rot180
+                      ? Math.abs(leveling.angleDeg || 0) < 1e-4
+                        ? '已旋 180° 原像素'
+                        : '已旋 180° ' + (leveling.angleDeg >= 0 ? '+' : '') + leveling.angleDeg.toFixed(2) + '°'
+                      : '已调平 ' + leveling.angleDeg.toFixed(2) + '°',
+                    'blue',
+                  )
                 : tag('0° 原像素')) +
               (!i && adjDesc ? tag('整图线性: ' + adjDesc, 'amber') : ''),
           ) +
@@ -2986,10 +2995,26 @@ function crop() {
     ) +
     btn('rulerUndo', '撤销', 'outline', '', !draft.rulerHistory.length) +
     btn('rulerZero', '归零 0°', 'outline', '', !isLeveled(leveling) && !leveling.p1) +
+    btn(
+      'togglerot180',
+      leveling.rot180 ? '旋转 180° ✓' : '旋转 180°',
+      leveling.rot180 ? 'blue' : 'outline',
+      '膜放反时无损旋转 180°（ECL 与 Merge 同步旋转，0° 微调时零插值）',
+    ) +
+    (leveling.rot180
+      ? btn(
+          'saverot180',
+          '另存旋转原图 (.tif)',
+          'outline',
+          '将旋转 180° 后的 ECL' + (draft.mergeData ? ' 与配对 Merge 一起' : '') + '无损另存为新 TIFF（_rot180.tif），不覆盖原文件',
+        )
+      : '') +
     '</div>' +
-    (isLeveled(leveling)
-      ? '<div class="banner info">已对 ECL 与 Merge 施加同一刚性旋转（双线性单次采样，原 TIFF 不变）。</div>'
-      : '<p class="muted" style="margin:6px 0 0">0° 时按原像素精确复制；两点标定完成后自动退出调平。</p>')
+    (leveling.rot180 && Math.abs(leveling.angleDeg || 0) < 1e-4
+      ? '<div class="banner info">已无损旋转 180°（ECL 与 Merge 同步，零插值原像素，原 TIFF 不变）。</div>'
+      : isLeveled(leveling)
+        ? '<div class="banner info">已对 ECL 与 Merge 施加同一刚性旋转（双线性单次采样，原 TIFF 不变）。</div>'
+        : '<p class="muted" style="margin:6px 0 0">0° 时按原像素精确复制；两点标定完成后自动退出调平。</p>')
 
   const adjHtml =
     field(
@@ -4201,9 +4226,9 @@ document.onpointerdown = (e) => {
         toast('两点距离过近，请重新选择第 2 个点')
         return
       }
-      const nextLev = computeLeveling(draft.f.w, draft.f.h, p1, p2)
+      const nextLev = computeLeveling(draft.f.w, draft.f.h, p1, p2, null, !!draft.leveling.rot180)
       applyLevelingUpdate(nextLev)
-      toast('已调平至 ' + nextLev.angleDeg.toFixed(2) + '°，已自动切回选区模式')
+      toast('已调平至 ' + (nextLev.rot180 ? '180° + ' : '') + nextLev.angleDeg.toFixed(2) + '°，已自动切回选区模式')
     }
     return
   }
@@ -4788,9 +4813,9 @@ document.onpointerup = document.onpointercancel = () => {
     const dist = Math.hypot(d.curCanvas.x - d.p1Canvas.x, d.curCanvas.y - d.p1Canvas.y)
     if (dist >= 8) {
       const p2Orig = inversePoint(d.curCanvas, draft.leveling)
-      const nextLev = computeLeveling(draft.f.w, draft.f.h, d.p1Orig, p2Orig)
+      const nextLev = computeLeveling(draft.f.w, draft.f.h, d.p1Orig, p2Orig, null, !!draft.leveling.rot180)
       applyLevelingUpdate(nextLev)
-      toast('已调平至 ' + nextLev.angleDeg.toFixed(2) + '°，已自动切回选区模式')
+      toast('已调平至 ' + (nextLev.rot180 ? '180° + ' : '') + nextLev.angleDeg.toFixed(2) + '°，已自动切回选区模式')
     } else {
       draft.rulerPendingP1 = d.p1Orig
       updateOverlaysOnly(false)
@@ -4800,7 +4825,7 @@ document.onpointerup = document.onpointercancel = () => {
   }
 
   if (d.kind === 'ruler-handle' && draft.leveling.p1 && draft.leveling.p2) {
-    const nextLev = computeLeveling(draft.f.w, draft.f.h, draft.leveling.p1, draft.leveling.p2)
+    const nextLev = computeLeveling(draft.f.w, draft.f.h, draft.leveling.p1, draft.leveling.p2, null, !!draft.leveling.rot180)
     applyLevelingUpdate(nextLev)
     return
   }
@@ -7291,9 +7316,9 @@ async function restore(data) {
       if (m) panelFileSet.add(m.id)
 
       let lev = identityLeveling(f.w, f.h)
-      if (fmt !== 'GelFig/1' && r.leveling && r.leveling.enabled) {
-        check(numOk(r.leveling.angleDeg, -45, 45))
-        lev = computeLeveling(f.w, f.h, r.leveling.p1, r.leveling.p2, r.leveling.angleDeg)
+      if (fmt !== 'GelFig/1' && r.leveling && (r.leveling.enabled || r.leveling.rot180)) {
+        check(numOk(r.leveling.angleDeg ?? 0, -45, 45))
+        lev = computeLeveling(f.w, f.h, r.leveling.p1, r.leveling.p2, r.leveling.angleDeg ?? 0, !!r.leveling.rot180)
       }
 
       const b = r.box
@@ -7730,13 +7755,27 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
       const eclImg = await load(f)
       if (!eclImg || !eclImg.pixels) return null
       let candBox = null
+      let candLev = null
       const mFile = findMergeFor(f)
       if (mFile) {
         const mImg = await load(mFile)
         if (mImg && mImg.pixels) {
           // Strictly use Merge-guided ECL-first sample box so faint/missed Markers are NEVER counted
-          const det = analyzePair(eclImg, mImg, { isLoadingControl: fIsLC })
-          const b = det && (det.box || det.crop)
+          let det = analyzePair(eclImg, mImg, { isLoadingControl: fIsLC })
+          let b = det && (det.box || det.crop)
+          if (autoLevelEnabled && b && b.w >= 40) {
+            const autoLev = estimateAutoLevelAngle(eclImg, b, det.tiltDeg || 0)
+            if (autoLev && Math.abs(autoLev.angleDeg) >= 0.6) {
+              candLev = computeLeveling(eclImg.w, eclImg.h, null, null, autoLev.angleDeg)
+              const detLev = analyzePair(eclImg, mImg, { leveling: candLev, isLoadingControl: fIsLC })
+              if (detLev && (detLev.box || detLev.crop)) {
+                det = detLev
+                b = detLev.box || detLev.crop
+              } else {
+                candLev = null
+              }
+            }
+          }
           if (b && b.w >= 40) candBox = b
         }
       }
@@ -7748,7 +7787,7 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
           return null
         }
       }
-      const r = analyzeEclSampleLanes(eclImg, candBox, null, { isLoadingControl: fIsLC })
+      const r = analyzeEclSampleLanes(eclImg, candBox, candLev, { isLoadingControl: fIsLC })
       return { ...r, fileId: f.id, label: labelOf(f) }
     } catch {
       return null
@@ -10841,26 +10880,71 @@ function run(action) {
     return
   } else if (a === 'autolevelnow') {
     if (!draft) return
-    // Measure on unrotated original image so repeated clicks don't compound error
-    const baseLev = identityLeveling(draft.f.w, draft.f.h)
-    const baseAnalysis = draft.origMerge ? analyzePair(draft.origEcl, draft.origMerge, { leveling: baseLev }) : null
+    // Measure on base image (with current rot180 orientation, 0° fine tilt) so repeated clicks don't compound error
+    const keepRot = !!draft.leveling.rot180
+    const baseLev = computeLeveling(draft.f.w, draft.f.h, null, null, 0, keepRot)
+    const baseAnalysis = draft.mergeData ? analyzePair(draft.eclData, draft.mergeData, { leveling: baseLev }) : null
     const baseMemTilt = baseAnalysis?.membranes?.[baseAnalysis.membraneIndex]?.tiltDeg || 0
     const baseBox = baseAnalysis?.box || draft.box
-    const lev = estimateAutoLevelAngle(draft.origEcl, baseBox, baseMemTilt)
+    const baseEcl = keepRot ? rotateImage180(draft.eclData) : draft.eclData
+    const lev = estimateAutoLevelAngle(baseEcl, baseBox, baseMemTilt)
     if (lev && Math.abs(lev.angleDeg) >= 0.6) {
       draft.autoLevelInfo = lev
-      applyLevelingUpdate(computeLeveling(draft.f.w, draft.f.h, null, null, lev.angleDeg))
+      applyLevelingUpdate(computeLeveling(draft.f.w, draft.f.h, null, null, lev.angleDeg, keepRot))
       const srcTxt = lev.source === 'band' ? '主条带' : '膜边界'
-      toast('已按' + srcTxt + '自动调平 ' + lev.angleDeg.toFixed(2) + '°')
+      toast('已按' + srcTxt + '自动调平 ' + (keepRot ? '180° + ' : '') + lev.angleDeg.toFixed(2) + '°')
     } else {
-      toast('当前条带已基本水平（倾角 < 0.6°），保持 0° 原像素')
+      toast(keepRot ? '当前条带已基本水平（倾角 < 0.6°），保持 180° 无损原像素' : '当前条带已基本水平（倾角 < 0.6°），保持 0° 原像素')
     }
     return
   } else if (a === 'rulerZero') {
     if (!draft) return
     draft.autoLevelInfo = null
-    applyLevelingUpdate(identityLeveling(draft.f.w, draft.f.h))
-    toast('已归零至 0° 原像素')
+    if (draft.leveling.rot180 && Math.abs(draft.leveling.angleDeg || 0) >= 1e-4) {
+      applyLevelingUpdate(computeLeveling(draft.f.w, draft.f.h, null, null, 0, true))
+      toast('微调角度已归零（保持 180° 无损原像素）')
+    } else {
+      applyLevelingUpdate(identityLeveling(draft.f.w, draft.f.h))
+      toast('已归零至 0° 原像素')
+    }
+    return
+  } else if (a === 'togglerot180') {
+    if (!draft) return
+    const nextRot = !draft.leveling.rot180
+    const nextLev = computeLeveling(
+      draft.f.w,
+      draft.f.h,
+      draft.leveling.p1,
+      draft.leveling.p2,
+      draft.leveling.angleDeg,
+      nextRot,
+    )
+    applyLevelingUpdate(nextLev)
+    toast(nextRot ? '已无损旋转 180°（ECL 与 Merge 同步，可另存新 TIFF）' : '已恢复原始方向')
+    return
+  } else if (a === 'saverot180') {
+    if (!draft || !draft.eclData) return
+    ;(async () => {
+      const rotName = (name) => String(name || 'blot').replace(/\.[^.]+$/, '') + '_rot180.tif'
+      const rotEcl = rotateImage180(draft.eclData)
+      const eclTif = new Blob([encodeTiffGray8(rotEcl.pixels, rotEcl.w, rotEcl.h, 300)], { type: 'image/tiff' })
+      const eclName = rotName(draft.f.name)
+      await save(eclTif, eclName)
+      let savedCount = 1
+      if (draft.mergeData && draft.m) {
+        await new Promise((res) => setTimeout(res, 180))
+        const rotMerge = rotateImage180(draft.mergeData)
+        const mergeTif = new Blob([encodeTiffGray8(rotMerge.pixels, rotMerge.w, rotMerge.h, 300)], { type: 'image/tiff' })
+        const mergeName = rotName(draft.m.name)
+        await save(mergeTif, mergeName)
+        savedCount = 2
+      }
+      toast(
+        savedCount > 1
+          ? '已无损另存 2 个 180° 旋转原图（ECL + Merge），未覆盖原文件'
+          : '已无损另存 180° 旋转原图：' + eclName + '（未覆盖原文件）',
+      )
+    })()
     return
   } else if (a === 'rulerUndo') {
     if (!draft || !draft.rulerHistory.length) return
@@ -11694,7 +11778,7 @@ document.oninput = (e) => {
     }
     if (key === 'angle') {
       if (v === '') return
-      const nextLev = computeLeveling(draft.f.w, draft.f.h, draft.leveling.p1, draft.leveling.p2, v)
+      const nextLev = computeLeveling(draft.f.w, draft.f.h, draft.leveling.p1, draft.leveling.p2, v, !!draft.leveling.rot180)
       applyLevelingUpdate(nextLev)
       return
     }
@@ -13303,8 +13387,8 @@ async function restoreIntoSinglePanel(targetPanel, data, fileName = '') {
     if (!f) return false
     const m = r.merge ? findLocalMatch(r.merge, true) : null
     const lev =
-      fmt !== 'GelFig/1' && r.leveling && r.leveling.enabled
-        ? computeLeveling(f.w, f.h, r.leveling.p1, r.leveling.p2, r.leveling.angleDeg)
+      fmt !== 'GelFig/1' && r.leveling && (r.leveling.enabled || r.leveling.rot180)
+        ? computeLeveling(f.w, f.h, r.leveling.p1, r.leveling.p2, r.leveling.angleDeg ?? 0, !!r.leveling.rot180)
         : identityLeveling(f.w, f.h)
     const box = clip(r.box, lev.canvasW, lev.canvasH)
     const adj =

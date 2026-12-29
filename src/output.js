@@ -1609,6 +1609,62 @@ export function encodeTiffRgb(rgba, w, h, dpi = 600) {
   return u8
 }
 
+// Baseline uncompressed 8-bit grayscale TIFF encoder (lossless, ImageJ/Photoshop/GelFig compatible)
+export function encodeTiffGray8(pixels, w, h, dpi = 300) {
+  const pixelBytes = w * h
+  const numEntries = 12
+  const ifdOffset = 8
+  const ifdSize = 2 + numEntries * 12 + 4
+  const xresOffset = ifdOffset + ifdSize
+  const yresOffset = xresOffset + 8
+  const dataOffset = yresOffset + 8
+  const buf = new ArrayBuffer(dataOffset + pixelBytes)
+  const dv = new DataView(buf)
+  const u8 = new Uint8Array(buf)
+
+  dv.setUint16(0, 0x4949, true)
+  dv.setUint16(2, 42, true)
+  dv.setUint32(4, ifdOffset, true)
+
+  let pos = ifdOffset
+  dv.setUint16(pos, numEntries, true)
+  pos += 2
+  const entry = (tag, type, count, val) => {
+    dv.setUint16(pos, tag, true)
+    dv.setUint16(pos + 2, type, true)
+    dv.setUint32(pos + 4, count, true)
+    if (type === 3 && count === 1) {
+      dv.setUint16(pos + 8, val, true)
+      dv.setUint16(pos + 10, 0, true)
+    } else {
+      dv.setUint32(pos + 8, val, true)
+    }
+    pos += 12
+  }
+  entry(256, 4, 1, w) // ImageWidth
+  entry(257, 4, 1, h) // ImageLength
+  entry(258, 3, 1, 8) // BitsPerSample = 8
+  entry(259, 3, 1, 1) // Compression = None
+  entry(262, 3, 1, 1) // PhotometricInterpretation = BlackIsZero
+  entry(273, 4, 1, dataOffset) // StripOffsets
+  entry(277, 3, 1, 1) // SamplesPerPixel = 1
+  entry(278, 4, 1, h) // RowsPerStrip
+  entry(279, 4, 1, pixelBytes) // StripByteCounts
+  entry(282, 5, 1, xresOffset) // XResolution
+  entry(283, 5, 1, yresOffset) // YResolution
+  entry(296, 3, 1, 2) // ResolutionUnit = inch
+  dv.setUint32(pos, 0, true)
+
+  const d = Math.max(72, Math.round(dpi || 300))
+  dv.setUint32(xresOffset, d, true)
+  dv.setUint32(xresOffset + 4, 1, true)
+  dv.setUint32(yresOffset, d, true)
+  dv.setUint32(yresOffset + 4, 1, true)
+
+  u8.set(pixels.subarray ? pixels.subarray(0, pixelBytes) : pixels, dataOffset)
+  return u8
+}
+
 export async function panelTiff(sc, dpi = 600) {
   const cv = await renderSceneCanvas(sc, dpi, false)
   const ctx = cv.getContext('2d')
@@ -2049,7 +2105,13 @@ export async function sourcesNature(panel, sc, lookup, load, progress, opts = fa
         ? [
             r.group || '',
             f.exposure || '',
-            isLeveled(r.leveling) ? r.leveling.angleDeg.toFixed(1) + '°' : '',
+            isLeveled(r.leveling)
+              ? r.leveling.rot180
+                ? Math.abs(r.leveling.angleDeg || 0) < 1e-4
+                  ? '180°'
+                  : '180° + ' + r.leveling.angleDeg.toFixed(1) + '°'
+                : r.leveling.angleDeg.toFixed(1) + '°'
+              : '',
           ]
             .filter(Boolean)
             .join(' · ')
@@ -2223,7 +2285,11 @@ export async function sources(s, lookup, load, progress) {
         }
 
         const levNote = isLeveled(r.leveling)
-          ? 'rot ' + r.leveling.angleDeg.toFixed(2) + '° (bilinear)'
+          ? r.leveling.rot180
+            ? Math.abs(r.leveling.angleDeg || 0) < 1e-4
+              ? 'rot 180° (exact)'
+              : 'rot 180° + ' + r.leveling.angleDeg.toFixed(2) + '° (bilinear)'
+            : 'rot ' + r.leveling.angleDeg.toFixed(2) + '° (bilinear)'
           : 'rot 0° (exact)'
         const adjNote = isDisplayAdjusted(r.adjust) ? ' · ' + describeDisplayAdjust(r.adjust) : ''
         const confirmedKdas = (r.markers || [])

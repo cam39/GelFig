@@ -38,6 +38,9 @@ import {
 import {
   identityLeveling,
   computeLeveling,
+  isLeveled,
+  rotateImage180,
+  resampleLeveled,
   forwardPoint,
   inversePoint,
   cropBoxToOrigPolygon,
@@ -61,6 +64,7 @@ import {
   svg,
   panelPdf,
   panelPsd,
+  encodeTiffGray8,
   labReportPdf,
   methodsAntibodyText,
   methodsSummaryText,
@@ -1844,6 +1848,134 @@ test('v1.0.4 · Marker-inferred MW sorting, fixed PSD layers/fontSize, collapsib
   assert.ok(appSrc.includes("a === 'usesrcdir'") && appSrc.includes("id: 'gelfig-export', mode: 'readwrite', startIn"), 'Direct folder picker startIn & usesrcdir must be wired')
   assert.ok(appSrc.includes("a === 'previewlastexport'") && appSrc.includes("a === 'copylastexportname'"), 'Export toast quick actions must be wired')
   assert.ok(!appSrc.includes('Strep-HRP'), 'Changelog and guide must use generic protein examples rather than user experiment names')
+})
+
+test('rot180 lossless geometry, combined fine leveling, and 8-bit grayscale TIFF round-trip', () => {
+  const w = 12,
+    h = 8
+  const pixels = new Uint8Array(w * h)
+  for (let i = 0; i < w * h; i++) pixels[i] = (i * 7 + 13) & 255
+  const img = { w, h, pixels }
+
+  // 1. Exact 180° lossless rotation
+  const lev180 = computeLeveling(w, h, null, null, 0, true)
+  assert.equal(lev180.enabled, true)
+  assert.equal(lev180.rot180, true)
+  assert.equal(lev180.interpolation, 'none')
+  assert.equal(isLeveled(lev180), true)
+  assert.equal(lev180.canvasW, w)
+  assert.equal(lev180.canvasH, h)
+
+  const res = resampleLeveled(img, lev180)
+  assert.equal(res.pixels[0], pixels[w * h - 1])
+  assert.equal(res.pixels[w * h - 1], pixels[0])
+  assert.deepEqual(res.pixels, rotateImage180(img).pixels)
+
+  const cropBox = { x: 2, y: 1, w: 4, h: 3 }
+  const cropped = cropLeveledPixels(img, cropBox, lev180)
+  for (let y = 0; y < cropBox.h; y++) {
+    for (let x = 0; x < cropBox.w; x++) {
+      assert.equal(cropped[y * cropBox.w + x], res.pixels[(cropBox.y + y) * w + (cropBox.x + x)])
+    }
+  }
+
+  // 2. Round-trip point projection for exact 180° and 180° + fine angle
+  const pt = { x: 3.25, y: 5.5 }
+  const fp180 = forwardPoint(pt, lev180)
+  assert.deepEqual(fp180, { x: w - pt.x, y: h - pt.y })
+  assert.deepEqual(inversePoint(fp180, lev180), pt)
+
+  const levCombo = computeLeveling(w, h, null, null, 2.5, true)
+  assert.equal(levCombo.rot180, true)
+  assert.equal(levCombo.angleDeg, 2.5)
+  const fpCombo = forwardPoint(pt, levCombo)
+  const invCombo = inversePoint(fpCombo, levCombo)
+  assert.ok(Math.abs(invCombo.x - pt.x) < 1e-6 && Math.abs(invCombo.y - pt.y) < 1e-6)
+
+  // 3. Lossless 8-bit grayscale TIFF encode -> decode round-trip
+  const tifBytes = encodeTiffGray8(res.pixels, w, h, 300)
+  const decoded = decode(tifBytes.buffer)
+  assert.equal(decoded.w, w)
+  assert.equal(decoded.h, h)
+  assert.deepEqual(decoded.pixels, res.pixels)
+})
+
+test('fused/blooming adjacent strong bands (e.g. lanes 6+7) count all 7 lanes and never clip lane 7', () => {
+  const w = 900,
+    h = 260
+  const ecl = new Uint8Array(w * h).fill(248)
+  const centers = [180, 260, 340, 420, 500, 580, 660]
+  for (let y = 115; y <= 145; y++) {
+    for (let x = 0; x < w; x++) {
+      let dark = 0
+      for (let i = 0; i < centers.length; i++) {
+        const dx = Math.abs(x - centers[i])
+        if (dx <= 28) dark = Math.max(dark, i >= 5 ? 210 : 175)
+        else if (dx <= 36) dark = Math.max(dark, (i >= 5 ? 160 : 90) * (1 - (dx - 28) / 8))
+      }
+      // Strong blooming bridge between Lane 6 (580) and Lane 7 (660) — stays > 50% dark
+      if (x >= 580 && x <= 660) {
+        dark = Math.max(dark, 155)
+      }
+      ecl[y * w + x] = Math.max(0, Math.round(248 - dark))
+    }
+  }
+  const box = { x: 100, y: 80, w: 660, h: 100 }
+  const fit = analyzeEclSampleLanes({ w, h, pixels: ecl }, box, null, { isLoadingControl: true })
+  assert.equal(fit.lanes, 7, 'Must count all 7 lanes even when lanes 6 & 7 bloom together')
+  assert.equal(fit.spanLanes, 7)
+  assert.ok(Math.abs(fit.lastCx - 660) <= 12, `lastCx should anchor on Lane 7 (~660), got ${fit.lastCx}`)
+  assert.ok(fit.lastX2 >= 685, `lastX2 must reach right edge of Lane 7 (>=685), got ${fit.lastX2}`)
+
+  // Also test 4-lane blot with symmetric middle pair (lanes 2+3) blooming together
+  const ecl4 = new Uint8Array(w * h).fill(248)
+  const c4 = [220, 320, 420, 520]
+  for (let y = 115; y <= 145; y++) {
+    for (let x = 0; x < w; x++) {
+      let dark = 0
+      for (let i = 0; i < c4.length; i++) {
+        const dx = Math.abs(x - c4[i])
+        const hw = i === 1 || i === 2 ? 32 : 24
+        if (dx <= hw) dark = Math.max(dark, i === 1 || i === 2 ? 215 : 175)
+        else if (dx <= hw + 10) dark = Math.max(dark, 110 * (1 - (dx - hw) / 10))
+      }
+      if (x >= 320 && x <= 420) dark = Math.max(dark, 95)
+      ecl4[y * w + x] = Math.max(0, Math.round(248 - dark))
+    }
+  }
+  const fit4 = analyzeEclSampleLanes({ w, h, pixels: ecl4 }, { x: 150, y: 80, w: 440, h: 100 }, null, {
+    isLoadingControl: true,
+  })
+  assert.equal(fit4.lanes, 4, 'Must count all 4 lanes when middle lanes 2+3 bloom together')
+})
+
+test('analyzeEclSampleLanes respects leveling rotation (3.5 deg) and recovers faint outer band', () => {
+  const w = 1000,
+    h = 700
+  const tiltDeg = 3.5
+  const lev = computeLeveling(w, h, null, null, tiltDeg)
+  // Paint 6 horizontal bands in leveled space, then inverse-map them into the unrotated 0° image
+  const orig = new Uint8Array(w * h).fill(248)
+  const centers = [260, 350, 440, 530, 620, 710]
+  const bandY = 360
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const lp = forwardPoint({ x, y }, lev)
+      if (Math.abs(lp.y - bandY) <= 12) {
+        for (let i = 0; i < centers.length; i++) {
+          if (Math.abs(lp.x - centers[i]) <= 24) {
+            // Make lane 6 intentionally weak (~12% of strong bands) to test weak+strong outer recovery
+            const dark = i === 5 ? 24 : 190
+            orig[y * w + x] = 248 - dark
+            break
+          }
+        }
+      }
+    }
+  }
+  const leveledBox = { x: 205, y: 315, w: 560, h: 90 }
+  const fit = analyzeEclSampleLanes({ w, h, pixels: orig }, leveledBox, lev, { isLoadingControl: true })
+  assert.equal(fit.lanes, 6, 'Must count all 6 lanes accurately under 3.5° leveling with weak outer band')
 })
 
 if (process.env.GF_TEST_DATA)

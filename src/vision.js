@@ -1003,8 +1003,17 @@ function detectEclBandInInterval(eclImg, sx1, sx2, safeTop, safeBot, opts = {}) 
     Number.isFinite(eclFit.lastCx)
   ) {
     const spanLanes = eclFit.spanLanes || eclFit.lanes
-    const tightL = Math.max(sx1, Math.round(eclFit.firstCx - eclFit.pitch * 0.52))
-    const tightR = Math.min(sx2, Math.round(eclFit.lastCx + eclFit.pitch * 0.52))
+    const sidePad = Math.max(8, Math.round(eclFit.pitch * 0.16))
+    const rawTightL = Math.round(eclFit.firstCx - eclFit.pitch * 0.52)
+    const rawTightR = Math.round(eclFit.lastCx + eclFit.pitch * 0.52)
+    const tightL = Math.max(
+      sx1,
+      Number.isFinite(eclFit.firstX1) ? Math.min(rawTightL, Math.round(eclFit.firstX1 - sidePad)) : rawTightL,
+    )
+    const tightR = Math.min(
+      sx2,
+      Number.isFinite(eclFit.lastX2) ? Math.max(rawTightR, Math.round(eclFit.lastX2 + sidePad)) : rawTightR,
+    )
     const bothMarkersBounded = !!(opts.hasLeftMarker && opts.hasRightMarker)
     const shouldTightHug =
       isLC ||
@@ -1428,21 +1437,27 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
   if (!eclImg || !eclImg.pixels || !box || !Number.isFinite(box.w) || box.w < 40) {
     return { lanes: 0, spanLanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
   }
-  const { w, h, pixels: p } = eclImg
+  const leveled = isLeveled(leveling)
+  const cw = leveled ? leveling.canvasW : eclImg.w
+  const ch = leveled ? leveling.canvasH : eclImg.h
   const x0 = Math.max(0, Math.round(box.x))
-  const x1 = Math.min(w - 1, Math.round(box.x + box.w))
+  const x1 = Math.min(cw, Math.round(box.x + box.w))
   const bw = x1 - x0
   const by0 = Math.max(0, Math.round(box.y))
-  const by1 = Math.min(h - 1, Math.round(box.y + box.h))
+  const by1 = Math.min(ch, Math.round(box.y + box.h))
   const bh = by1 - by0
-  if (bw < 40 || bh < 6) return { lanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+  if (bw < 40 || bh < 6) return { lanes: 0, spanLanes: 0, peakCount: 0, pitch: 0, acf: 0, conf: 0 }
+
+  // Sample directly in leveled coordinates so tilted/rot180 boxes NEVER read shifted unrotated pixels
+  const patch = cropLeveledPixels(eclImg, { x: x0, y: by0, w: bw, h: bh }, leveling, 255)
 
   // Estimate bright background inside the crop box
   const bgSamples = []
   const syStep = Math.max(1, Math.floor(bh / 24))
   const sxStep = Math.max(4, Math.floor(bw / 64))
-  for (let y = by0; y <= by1; y += syStep) {
-    for (let x = x0; x <= x1; x += sxStep) bgSamples.push(p[y * w + x])
+  for (let r = 0; r < bh; r += syStep) {
+    const ro = r * bw
+    for (let c = 0; c < bw; c += sxStep) bgSamples.push(patch[ro + c])
   }
   bgSamples.sort((a, b) => a - b)
   const bg = bgSamples[Math.floor(bgSamples.length * 0.9)] || 245
@@ -1451,11 +1466,11 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
   const rowScore = new Float32Array(bh)
   const colStep = Math.max(2, Math.floor(bw / 180))
   for (let r = 0; r < bh; r++) {
-    const y = by0 + r
+    const ro = r * bw
     let sum = 0
     let cnt = 0
-    for (let x = x0; x <= x1; x += colStep) {
-      const d = bg - p[y * w + x]
+    for (let c = 0; c < bw; c += colStep) {
+      const d = bg - patch[ro + c]
       if (d > 8) sum += d
       cnt++
     }
@@ -1470,22 +1485,21 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
     }
   }
   const halfCore = Math.max(3, Math.min(12, Math.round(bh * 0.22)))
-  const cy0 = Math.max(by0, by0 + bestR - halfCore)
-  const cy1 = Math.min(by1, by0 + bestR + halfCore)
+  const cr0 = Math.max(0, bestR - halfCore)
+  const cr1 = Math.min(bh - 1, bestR + halfCore)
 
   // 2. Build horizontal darkness profile across the core band
   const prof = new Float32Array(bw)
-  const cyStep = Math.max(1, Math.floor((cy1 - cy0) / 10))
-  for (let i = 0; i < bw; i++) {
-    const x = x0 + i
+  const cyStep = Math.max(1, Math.floor((cr1 - cr0) / 10))
+  for (let c = 0; c < bw; c++) {
     let sum = 0
     let cnt = 0
-    for (let y = cy0; y <= cy1; y += cyStep) {
-      const d = bg - p[y * w + x]
+    for (let r = cr0; r <= cr1; r += cyStep) {
+      const d = bg - patch[r * bw + c]
       if (d > 0) sum += d
       cnt++
     }
-    prof[i] = cnt ? sum / cnt : 0
+    prof[c] = cnt ? sum / cnt : 0
   }
 
   // Gentle 2-pass box smoothing (keeps tight white inter-lane gaps crisp)
@@ -1569,7 +1583,10 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
           }
           const refPeak = Math.min(a.peakV, b.peakV)
           const gap = b.x1 - a.x2
-          if (minValley > refPeak * 0.68 || (gap <= 2 && minValley > refPeak * 0.5)) {
+          const mergedW = b.x2 - a.x1 + 1
+          // Avoid merging two already-distinct full-width bands across a real dip
+          const looksLikeTwoBands = mergedW > Math.max(a.w, b.w) * 1.65 && minValley < refPeak * 0.85
+          if (!looksLikeTwoBands && (minValley > refPeak * 0.68 || (gap <= 2 && minValley > refPeak * 0.5))) {
             next.push(makeIsland(a.x1, b.x2))
             i++
             merged = true
@@ -1583,35 +1600,82 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
     return islands
   }
 
-  // Evaluate candidate thresholds; mild threshold catches weak lanes, mid threshold separates close strong lanes
-  const candFracs = [0.22, 0.14, 0.30, 0.09]
+  // Evaluate candidate thresholds; mild threshold catches weak lanes, higher thresholds separate blooming strong bands
+  const candFracs = [0.22, 0.14, 0.30, 0.42, 0.55, 0.09]
   let bestIslandEval = null
   for (const frac of candFracs) {
-    const islands = extractIslands(frac)
+    const rawIslands = extractIslands(frac)
+    if (rawIslands.length < 3 || rawIslands.length > 24) continue
+    const rawGaps = []
+    for (let i = 1; i < rawIslands.length; i++) {
+      rawGaps.push(rawIslands[i].cx - rawIslands[i - 1].cx)
+    }
+    const sortedRawGaps = [...rawGaps].sort((a, b) => a - b)
+    // Lower-quartile anchor resists both 2x missing-lane gaps and 1.5x fused-pair gaps
+    const qIdx = Math.max(0, Math.min(sortedRawGaps.length - 1, Math.floor(sortedRawGaps.length * 0.35)))
+    const qGap = sortedRawGaps[qIdx]
+    const baseGaps = sortedRawGaps.filter((g) => g >= qGap * 0.72 && g <= qGap * 1.38)
+    if (!baseGaps.length) continue
+    const pitch = baseGaps.reduce((s, v) => s + v, 0) / baseGaps.length
+    const rawWidths = rawIslands.map((it) => it.w).sort((a, b) => a - b)
+    const medW = rawWidths[Math.max(0, Math.floor((rawWidths.length - 1) * 0.4))]
+    // Physical sanity: center-to-center pitch must exceed typical single-band width
+    if (pitch < Math.max(24, medW * 0.92)) continue
+
+    // Decompose fused/blooming adjacent strong bands whose width clearly spans >= 2 lanes
+    // Include medW * 1.85 ceiling so symmetric middle-pair fusion (e.g. lanes 2+3 in a 4-lane blot,
+    // which inflates raw pitch to 1.5x) is still caught and decomposed accurately.
+    const islands = []
+    let fusedSplits = 0
+    const singleGap = Math.max(0, pitch - medW)
+    const fuseThresh = Math.min(Math.max(medW * 1.55, pitch * 1.25), medW * 1.85)
+    for (const it of rawIslands) {
+      if (it.w > fuseThresh) {
+        const pitchByGap = Math.round((it.w + singleGap) / pitch)
+        const pitchByW = Math.round(it.w / Math.max(12, medW * 1.15))
+        const k = Math.max(2, Math.min(6, it.w > pitch * 1.25 ? pitchByGap : pitchByW))
+        const effW = Math.min(medW, it.w / k)
+        const span = Math.max(1, it.w - effW)
+        for (let j = 0; j < k; j++) {
+          const cx = it.x1 + effW * 0.5 + (k > 1 ? (j * span) / (k - 1) : 0)
+          islands.push({
+            x1: j === 0 ? it.x1 : Math.round(cx - effW * 0.5),
+            x2: j === k - 1 ? it.x2 : Math.round(cx + effW * 0.5),
+            w: effW,
+            cx,
+            peakV: it.peakV,
+            peakX: Math.round(cx),
+          })
+        }
+        fusedSplits += k - 1
+      } else {
+        islands.push(it)
+      }
+    }
     if (islands.length < 3 || islands.length > 24) continue
+
     const gaps = []
     for (let i = 1; i < islands.length; i++) {
       gaps.push(islands[i].cx - islands[i - 1].cx)
     }
-    const sortedGaps = [...gaps].sort((a, b) => a - b)
-    // Lower quartile-ish anchor resists 2x missing-lane gaps (e.g. blank Lane 4 in a 6-lane blot)
-    const qIdx = Math.max(0, Math.min(sortedGaps.length - 1, Math.floor(sortedGaps.length * 0.35)))
-    const qGap = sortedGaps[qIdx]
-    const baseGaps = sortedGaps.filter((g) => g >= qGap * 0.72 && g <= qGap * 1.42)
-    if (!baseGaps.length) continue
-    const pitch = baseGaps.reduce((s, v) => s + v, 0) / baseGaps.length
-    const widths = islands.map((it) => it.w).sort((a, b) => a - b)
-    const medW = widths[Math.floor(widths.length / 2)]
-    // Physical sanity: center-to-center pitch must exceed typical band width
-    if (pitch < Math.max(24, medW * 0.92)) continue
-
+    // Re-estimate pitch after decomposition (critical when symmetric fusion inflated rawGaps)
+    let effPitch = pitch
+    if (fusedSplits > 0 && gaps.length >= 2) {
+      const sg = [...gaps].sort((a, b) => a - b)
+      const qg = sg[Math.max(0, Math.min(sg.length - 1, Math.floor(sg.length * 0.35)))]
+      const bg2 = sg.filter((g) => g >= qg * 0.72 && g <= qg * 1.38)
+      if (bg2.length) {
+        const p2 = bg2.reduce((s, v) => s + v, 0) / bg2.length
+        if (p2 >= Math.max(24, medW * 0.92)) effPitch = p2
+      }
+    }
     // Compute regularity & missing-lane steps
     let totalSteps = 0
     let maxRatioErr = 0
     let okGaps = 0
     for (const g of gaps) {
-      const steps = Math.max(1, Math.min(3, Math.round(g / pitch)))
-      const err = Math.abs(g / pitch - steps) / steps
+      const steps = Math.max(1, Math.min(3, Math.round(g / effPitch)))
+      const err = Math.abs(g / effPitch - steps) / steps
       if (err > maxRatioErr) maxRatioErr = err
       if (err <= 0.28) okGaps++
       totalSteps += steps
@@ -1624,30 +1688,37 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
     if (!opts.isLoadingControl) {
       const leftMargin = islands[0].cx
       const rightMargin = bw - 1 - islands[islands.length - 1].cx
-      if (leftMargin > pitch * 1.15 && leftMargin < pitch * 1.9) {
+      if (leftMargin > effPitch * 1.15 && leftMargin < effPitch * 1.9) {
         lanes += 1
       }
-      if (rightMargin > pitch * 1.15 && rightMargin < pitch * 1.9) {
+      if (rightMargin > effPitch * 1.15 && rightMargin < effPitch * 1.9) {
         lanes += 1
       }
     }
-    // Check consistency with full box width (gentle bonus when span fills box well)
-    const boxEst = Math.round(bw / pitch)
+    // Penalize any residual abnormally wide island so a higher threshold that cleanly separates bands wins
+    const maxIslandW = Math.max(...islands.map((it) => it.w))
+    const wideBlobPenalty = maxIslandW > medW * 1.65 ? 0.16 : 0
+    // Check consistency with full box width (gentle bonus when span fills box well; prefer native separation)
+    const boxEst = Math.round(bw / effPitch)
     const spanRatio = (islands[islands.length - 1].cx - islands[0].cx) / Math.max(1, bw)
     const score =
       reg * 0.55 +
       (1 - Math.min(1, maxRatioErr * 2)) * 0.2 +
       Math.min(1, spanRatio / 0.72) * 0.15 +
       (Math.abs(lanes - boxEst) <= 1 ? 0.1 : 0) +
-      (frac === 0.22 ? 0.03 : 0)
+      (frac === 0.22 ? 0.02 : 0) -
+      Math.min(0.06, fusedSplits * 0.015) -
+      wideBlobPenalty
     if (!bestIslandEval || score > bestIslandEval.score) {
       bestIslandEval = {
         lanes: Math.max(2, Math.min(24, lanes)),
         spanLanes: Math.max(2, Math.min(24, spanLanes)),
         peakCount: islands.length,
-        pitch: Math.round(pitch),
+        pitch: Math.round(effPitch),
         firstCx: x0 + islands[0].cx,
         lastCx: x0 + islands[islands.length - 1].cx,
+        firstX1: x0 + islands[0].x1,
+        lastX2: x0 + islands[islands.length - 1].x2,
         medW,
         conf: Number(Math.min(0.99, Math.max(0.35, score)).toFixed(2)),
         score,
@@ -1657,13 +1728,71 @@ export function analyzeEclSampleLanes(eclImg, box, leveling = null, opts = {}) {
   }
 
   if (bestIslandEval && bestIslandEval.reg >= 0.7 && bestIslandEval.conf >= 0.62) {
+    // Recover genuine faint outer ECL bands (weak vs strong mix) at exact +-1*pitch using local noise floor.
+    // Prestained Markers have zero ECL signal (~0), so they never pass weakPeakTh.
+    const sortedProf = Array.from(smooth).sort((a, b) => a - b)
+    const baseN = Math.max(4, Math.floor(sortedProf.length * 0.35))
+    const bgMed = sortedProf[Math.floor(baseN * 0.5)] || 0
+    const bgDevs = []
+    for (let i = 0; i < baseN; i++) bgDevs.push(Math.abs(sortedProf[i] - bgMed))
+    bgDevs.sort((a, b) => a - b)
+    const bgMad = Math.max(1.2, bgDevs[Math.floor(bgDevs.length * 0.5)] || 1.2)
+    const weakPeakTh = Math.max(8, bgMed + bgMad * 4.5)
+    const minWeakW = Math.max(4, Math.round(bestIslandEval.medW * 0.3))
+
+    const probeOuterBand = (targetRelX) => {
+      const halfWin = Math.round(bestIslandEval.pitch * 0.32)
+      const lo = Math.max(0, Math.round(targetRelX - halfWin))
+      const hi = Math.min(bw - 1, Math.round(targetRelX + halfWin))
+      if (hi - lo < minWeakW) return null
+      let pkV = 0
+      let pkX = Math.round(targetRelX)
+      for (let i = lo; i <= hi; i++) {
+        if (smooth[i] > pkV) { pkV = smooth[i]; pkX = i }
+      }
+      if (pkV < weakPeakTh) return null
+      const edgeTh = Math.max(bgMed + bgMad * 2, pkV * 0.45)
+      let lx = pkX
+      let rx = pkX
+      while (lx > lo && smooth[lx - 1] >= edgeTh) lx--
+      while (rx < hi && smooth[rx + 1] >= edgeTh) rx++
+      if (rx - lx + 1 < minWeakW) return null
+      return { cx: (lx + rx) / 2, x1: lx, x2: rx }
+    }
+
+    let { lanes, spanLanes, peakCount, pitch: pOut, firstCx, lastCx, firstX1, lastX2 } = bestIslandEval
+    for (let step = 0; step < 2; step++) {
+      const leftRel = firstCx - x0 - pOut
+      if (leftRel < bestIslandEval.medW * 0.25) break
+      const hit = probeOuterBand(leftRel)
+      if (!hit) break
+      lanes = Math.min(24, lanes + 1)
+      spanLanes = Math.min(24, spanLanes + 1)
+      peakCount += 1
+      firstCx = x0 + hit.cx
+      firstX1 = Math.min(firstX1, x0 + hit.x1)
+    }
+    for (let step = 0; step < 2; step++) {
+      const rightRel = lastCx - x0 + pOut
+      if (rightRel > bw - 1 - bestIslandEval.medW * 0.25) break
+      const hit = probeOuterBand(rightRel)
+      if (!hit) break
+      lanes = Math.min(24, lanes + 1)
+      spanLanes = Math.min(24, spanLanes + 1)
+      peakCount += 1
+      lastCx = x0 + hit.cx
+      lastX2 = Math.max(lastX2, x0 + hit.x2)
+    }
+
     return {
-      lanes: bestIslandEval.lanes,
-      spanLanes: bestIslandEval.spanLanes,
-      peakCount: bestIslandEval.peakCount,
-      pitch: bestIslandEval.pitch,
-      firstCx: bestIslandEval.firstCx,
-      lastCx: bestIslandEval.lastCx,
+      lanes,
+      spanLanes,
+      peakCount,
+      pitch: pOut,
+      firstCx,
+      lastCx,
+      firstX1,
+      lastX2,
       acf: 0,
       conf: bestIslandEval.conf,
     }

@@ -4,6 +4,7 @@
 export function identityLeveling(w, h) {
   return {
     enabled: false,
+    rot180: false,
     p1: null,
     p2: null,
     angleDeg: 0,
@@ -29,7 +30,8 @@ export function normalizeLevelingAngle(p1, p2) {
   return Math.max(-45, Math.min(45, deg))
 }
 
-export function computeLeveling(w, h, p1 = null, p2 = null, angleOverrideDeg = null) {
+export function computeLeveling(w, h, p1 = null, p2 = null, angleOverrideDeg = null, rot180 = false) {
+  const isRot180 = Boolean(rot180)
   let angleDeg =
     angleOverrideDeg !== null && Number.isFinite(angleOverrideDeg)
       ? Math.max(-45, Math.min(45, angleOverrideDeg))
@@ -41,11 +43,14 @@ export function computeLeveling(w, h, p1 = null, p2 = null, angleOverrideDeg = n
   if (Math.abs(angleDeg) < 1e-4) {
     return {
       ...identityLeveling(w, h),
+      enabled: isRot180,
+      rot180: isRot180,
       p1: cleanP1,
       p2: cleanP2,
     }
   }
-  const rad = (angleDeg * Math.PI) / 180
+  const totalDeg = (isRot180 ? 180 : 0) + angleDeg
+  const rad = (totalDeg * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
   const cx = w / 2
@@ -66,6 +71,7 @@ export function computeLeveling(w, h, p1 = null, p2 = null, angleOverrideDeg = n
   const canvasH = Math.max(2, Math.ceil(maxY - minY))
   return {
     enabled: true,
+    rot180: isRot180,
     p1: cleanP1,
     p2: cleanP2,
     angleDeg,
@@ -79,12 +85,29 @@ export function computeLeveling(w, h, p1 = null, p2 = null, angleOverrideDeg = n
 }
 
 export function isLeveled(lev) {
-  return !!(lev && lev.enabled && Math.abs(lev.angleDeg) >= 1e-4)
+  return !!(lev && (lev.rot180 || (lev.enabled && Math.abs(lev.angleDeg) >= 1e-4)))
+}
+
+function isExactRot180(lev) {
+  return !!(lev && lev.rot180 && Math.abs(lev.angleDeg || 0) < 1e-4)
+}
+
+function effectiveAngleDeg(lev) {
+  return (lev?.rot180 ? 180 : 0) + (lev?.angleDeg || 0)
+}
+
+export function rotateImage180(img) {
+  const { w, h, pixels } = img
+  const n = w * h
+  const out = new Uint8Array(n)
+  for (let i = 0; i < n; i++) out[i] = pixels[n - 1 - i]
+  return { w, h, pixels: out }
 }
 
 export function forwardPoint(pt, lev) {
   if (!isLeveled(lev)) return { x: pt.x, y: pt.y }
-  const rad = (lev.angleDeg * Math.PI) / 180
+  if (isExactRot180(lev)) return { x: lev.canvasW - pt.x, y: lev.canvasH - pt.y }
+  const rad = (effectiveAngleDeg(lev) * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
   const dx = pt.x - lev.center.x
@@ -97,7 +120,8 @@ export function forwardPoint(pt, lev) {
 
 export function inversePoint(pt, lev) {
   if (!isLeveled(lev)) return { x: pt.x, y: pt.y }
-  const rad = (lev.angleDeg * Math.PI) / 180
+  if (isExactRot180(lev)) return { x: lev.canvasW - pt.x, y: lev.canvasH - pt.y }
+  const rad = (effectiveAngleDeg(lev) * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
   const dx = pt.x - lev.center.x - lev.offsetX
@@ -147,10 +171,11 @@ function sampleBilinear(pixels, w, h, x, y, fill = 255) {
 // Single-pass resampling directly from original TIFF pixels.
 export function resampleLeveled(img, lev, fill = 255) {
   if (!isLeveled(lev)) return { w: img.w, h: img.h, pixels: img.pixels }
+  if (isExactRot180(lev)) return rotateImage180(img)
   const cw = lev.canvasW
   const ch = lev.canvasH
   const out = new Uint8Array(cw * ch)
-  const rad = (lev.angleDeg * Math.PI) / 180
+  const rad = (effectiveAngleDeg(lev) * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
   const cx = lev.center.x
@@ -172,7 +197,7 @@ export function resampleLeveled(img, lev, fill = 255) {
 }
 
 // Crop pixels in leveled coordinates, sampling once directly from original TIFF pixels.
-// At zero angle, copies original bytes verbatim with zero interpolation.
+// At zero angle (or exact 180°), copies original bytes verbatim with zero interpolation.
 export function cropLeveledPixels(img, box, lev, fill = 255) {
   if (!isLeveled(lev)) {
     const out = new Uint8Array(box.w * box.h)
@@ -182,8 +207,21 @@ export function cropLeveledPixels(img, box, lev, fill = 255) {
     }
     return out
   }
+  if (isExactRot180(lev)) {
+    const out = new Uint8Array(box.w * box.h)
+    const { w, h, pixels } = img
+    for (let y = 0; y < box.h; y++) {
+      const sy = h - 1 - (box.y + y)
+      const srcRow = sy * w
+      const dstRow = y * box.w
+      for (let x = 0; x < box.w; x++) {
+        out[dstRow + x] = pixels[srcRow + (w - 1 - (box.x + x))]
+      }
+    }
+    return out
+  }
   const out = new Uint8Array(box.w * box.h)
-  const rad = (lev.angleDeg * Math.PI) / 180
+  const rad = (effectiveAngleDeg(lev) * Math.PI) / 180
   const cos = Math.cos(rad)
   const sin = Math.sin(rad)
   const cx = lev.center.x
