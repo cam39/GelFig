@@ -269,11 +269,36 @@ export async function digest(data) {
   ).join('')
 }
 
-// Editable prestained protein Marker ladder presets (kDa, descending).
-export const MARKER_PRESETS = {
+// Built-in commercial prestained protein Marker catalog (kDa, descending).
+export const COMMERCIAL_MARKER_CATALOG = {
   'GenStar M221': [180, 135, 100, 75, 65, 45, 35, 25, 15, 10],
   'Vazyme MP102': [180, 130, 100, 70, 55, 40, 35, 25, 15, 10],
+  'Thermo PageRuler 26616': [180, 130, 100, 70, 55, 40, 35, 25, 15, 10],
+  'Thermo PageRuler Plus 26619': [250, 130, 100, 70, 55, 35, 25, 15, 10],
+  'Bio-Rad Precision Plus 1610374': [250, 150, 100, 75, 50, 37, 25, 20, 15, 10],
+  'Epizyme WJ103 (雅酶)': [250, 150, 100, 70, 50, 40, 35, 25, 20, 15, 10],
+  'Beyotime P0077 (碧云天)': [180, 130, 100, 70, 55, 40, 35, 25, 15, 10],
+  'Solarbio PR1910 (索莱宝)': [180, 130, 95, 72, 55, 43, 34, 26, 17, 10],
+  'CST 7720': [200, 140, 100, 80, 60, 50, 40, 30, 20, 10],
+}
+
+// Default starter Marker ladder presets (kDa, descending).
+export const MARKER_PRESETS = {
+  'GenStar M221': [...COMMERCIAL_MARKER_CATALOG['GenStar M221']],
+  'Vazyme MP102': [...COMMERCIAL_MARKER_CATALOG['Vazyme MP102']],
+  'Thermo PageRuler 26616': [...COMMERCIAL_MARKER_CATALOG['Thermo PageRuler 26616']],
+  'Bio-Rad Precision Plus 1610374': [...COMMERCIAL_MARKER_CATALOG['Bio-Rad Precision Plus 1610374']],
+  'Epizyme WJ103 (雅酶)': [...COMMERCIAL_MARKER_CATALOG['Epizyme WJ103 (雅酶)']],
   '自定义': [],
+}
+
+// Parse user-entered Marker kDa list into unique descending positive numbers (<= 2000).
+export function parseMarkerLadderList(text) {
+  const tokens = String(text || '')
+    .split(/[\s,，、;；/|]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n) && n > 0 && n <= 2000)
+  return Array.from(new Set(tokens.map((n) => Math.round(n * 10) / 10))).sort((a, b) => b - a)
 }
 
 // Top-journal & colorblind-friendly palettes

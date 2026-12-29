@@ -5,7 +5,9 @@ import {
   match,
   digest,
   clip,
+  COMMERCIAL_MARKER_CATALOG,
   MARKER_PRESETS,
+  parseMarkerLadderList,
   DEFAULT_GROUPS,
   DEFAULT_GROUP_MAP,
   DEFAULT_PROTEIN_MAP,
@@ -370,11 +372,60 @@ function guessCellLineFromFolder(folderName) {
   return found.join(' / ')
 }
 
+function cloneDefaultMarkerPresets() {
+  const out = {}
+  for (const [k, vals] of Object.entries(MARKER_PRESETS)) out[k] = [...vals]
+  return out
+}
+
+function sanitizeMarkerPresets(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return cloneDefaultMarkerPresets()
+  const out = {}
+  for (const [k, vals] of Object.entries(raw)) {
+    const name = String(k || '').trim()
+    if (!name) continue
+    const arr = Array.isArray(vals)
+      ? Array.from(
+          new Set(
+            vals
+              .map((n) => Number(n))
+              .filter((n) => Number.isFinite(n) && n > 0 && n <= 2000)
+              .map((n) => Math.round(n * 10) / 10),
+          ),
+        ).sort((a, b) => b - a)
+      : []
+    out[name] = arr
+  }
+  return Object.keys(out).length ? out : cloneDefaultMarkerPresets()
+}
+
+function resolveDefaultMarkerPreset(presets, preferred) {
+  if (preferred && Object.prototype.hasOwnProperty.call(presets, preferred)) return preferred
+  const keys = Object.keys(presets)
+  return keys[0] || 'GenStar M221'
+}
+
+function resolveDefaultMarkerPickKda(presets, presetName, preferred) {
+  const vals = presets[presetName] || []
+  const n = Number(preferred)
+  if (Number.isFinite(n) && n > 0 && n <= 2000) {
+    if (!vals.length || vals.includes(n)) return n
+  }
+  return vals.length ? vals[0] : 45
+}
+
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(PREFS_KEY)
     if (raw) {
       const parsed = JSON.parse(raw)
+      const markerPresets = sanitizeMarkerPresets(parsed.markerPresets)
+      const markerPreset = resolveDefaultMarkerPreset(markerPresets, parsed.markerPreset)
+      const markerPickKda = resolveDefaultMarkerPickKda(markerPresets, markerPreset, parsed.markerPickKda)
+      const validSide = ['all', 'left', 'right', 'middle'].includes(parsed.markerRefSide)
+        ? parsed.markerRefSide
+        : 'all'
+      const validNudge = [1, 2, 5, 10].includes(Number(parsed.nudgeStep)) ? Number(parsed.nudgeStep) : 1
       return {
         groups:
           Array.isArray(parsed.groups) && parsed.groups.length
@@ -391,9 +442,17 @@ function loadPrefs() {
         autoNormalize: parsed.autoNormalize !== false,
         palette: COLOR_PALETTES[parsed.palette] ? parsed.palette : 'okabe',
         dotSyncColor: parsed.dotSyncColor !== false,
+        markerPresets,
+        markerPreset,
+        markerPickKda,
+        markerRefSide: validSide,
+        nudgeStep: validNudge,
+        cropWheelZoom: !!parsed.cropWheelZoom,
       }
     }
   } catch {}
+  const markerPresets = cloneDefaultMarkerPresets()
+  const markerPreset = resolveDefaultMarkerPreset(markerPresets, 'GenStar M221')
   return {
     groups: [...DEFAULT_GROUPS],
     groupMap: { ...DEFAULT_GROUP_MAP },
@@ -401,6 +460,12 @@ function loadPrefs() {
     autoNormalize: true,
     palette: 'okabe',
     dotSyncColor: true,
+    markerPresets,
+    markerPreset,
+    markerPickKda: resolveDefaultMarkerPickKda(markerPresets, markerPreset, 45),
+    markerRefSide: 'all',
+    nudgeStep: 1,
+    cropWheelZoom: false,
   }
 }
 
@@ -749,7 +814,7 @@ let panels = [makePanel('Panel A', 'A')],
   composeQuantListOpen = false,
   labChipEditMode = false,
   libCollapsed = new Set(),
-  cropWheelZoom = false,
+  cropWheelZoom = !!prefs.cropWheelZoom,
   cropExpandSide = null,
   cropLayout = (typeof localStorage !== 'undefined' && localStorage.getItem('gelfig_crop_layout')) || 'side',
   spliceApplyAll = true,
@@ -786,11 +851,7 @@ let panels = [makePanel('Panel A', 'A')],
   selAnnId = null,
   lastScene = null,
   pendingImport = null,
-  customPresets = {
-    'GenStar M221': [...MARKER_PRESETS['GenStar M221']],
-    'Vazyme MP102': [...MARKER_PRESETS['Vazyme MP102']],
-    '自定义': [],
-  }
+  customPresets = prefs.markerPresets
 
 const cache = new Map(),
   active = new Map(),
@@ -2294,7 +2355,7 @@ async function openCrop(f, editId = null) {
     rulerPendingP1: null,
     undoStack: [],
     tool: 'crop',
-    nudgeStep: 1,
+    nudgeStep: prefs.nudgeStep || 1,
     view: { mode: 'fit', box: [0, 0, cw, ch] },
     analysis: null,
     membraneIndex: 0,
@@ -2312,9 +2373,16 @@ async function openCrop(f, editId = null) {
     group: initGroup,
     targetKDaText: r ? formatTargetKDaList(r) : '',
     markers: r?.markers ? r.markers.map((mk) => ({ ...mk })) : [],
-    markerPreset: 'GenStar M221',
-    markerPickKda: 45,
-    markerRefSide: r?.markerRefSide || 'all',
+    markerPreset: (() => {
+      const rowPreset = r?.markers?.find((mk) => mk.ladderPreset && Object.prototype.hasOwnProperty.call(customPresets, mk.ladderPreset))?.ladderPreset
+      return resolveDefaultMarkerPreset(customPresets, rowPreset || prefs.markerPreset)
+    })(),
+    markerPickKda: (() => {
+      const rowPreset = r?.markers?.find((mk) => mk.ladderPreset && Object.prototype.hasOwnProperty.call(customPresets, mk.ladderPreset))?.ladderPreset
+      const activePreset = resolveDefaultMarkerPreset(customPresets, rowPreset || prefs.markerPreset)
+      return resolveDefaultMarkerPickKda(customPresets, activePreset, prefs.markerPickKda)
+    })(),
+    markerRefSide: r?.markerRefSide || prefs.markerRefSide || 'all',
     legacyMw: r?.legacyMw || '',
     legacyTick: r?.legacyTick ?? 50,
     legacyUnverified: !!r?.legacyUnverified,
@@ -3156,7 +3224,9 @@ function crop() {
         .map((v) => btn('pickkda:' + v, String(v), Number(markerPickKda) === v ? 'active' : ''))
         .join('') +
       '</div>'
-    : ''
+    : '<div style="margin:4px 0 6px">' +
+      btn('editmkpreset:' + encodeURIComponent(markerPreset), '+ 配置「' + markerPreset + '」梯带 kDa', 'link') +
+      '</div>'
 
   const mkItemsHtml = markers.length
     ? '<div class="mk-list">' +
@@ -3369,12 +3439,17 @@ function crop() {
         ),
       field(
         'Marker 预设',
-        pick(
-          'mkpreset',
-          'Marker 预设',
-          Object.keys(customPresets).map((k) => [k, k]),
-          markerPreset,
-        ),
+        '<div class="row" style="gap:6px;width:100%">' +
+          '<div style="flex:1;min-width:0">' +
+          pick(
+            'mkpreset',
+            'Marker 预设',
+            Object.keys(customPresets).map((k) => [k, k]),
+            markerPreset,
+          ) +
+          '</div>' +
+          btn('openmkpresets', '管理', 'outline', '增减商品化 Marker、设为默认或自定义梯带') +
+          '</div>',
       ) +
         field(
           '点击赋值 kDa',
@@ -8381,6 +8456,86 @@ function openDictDialog() {
   )
 }
 
+function openMarkerPresetDialog(editName = '') {
+  const presets = prefs.markerPresets || customPresets
+  const activeDefault = resolveDefaultMarkerPreset(presets, prefs.markerPreset)
+  const names = Object.keys(presets)
+  const rowsHtml = names
+    .map((name) => {
+      const vals = presets[name] || []
+      const encName = encodeURIComponent(name)
+      const isDef = name === activeDefault
+      const kdaPreview = vals.length ? vals.join(', ') + ' kDa' : '未配置梯带（点击编辑添加）'
+      return (
+        '<div class="dict-map-row" style="align-items:center;gap:8px">' +
+        '<div style="flex:1;min-width:0">' +
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+        '<b>' + esc(name) + '</b>' +
+        (isDef ? '<span class="tag blue">当前默认</span>' : '') +
+        '</div>' +
+        '<div style="font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all">' +
+        esc(kdaPreview) +
+        '</div></div>' +
+        '<div class="row" style="gap:4px;flex-shrink:0">' +
+        (isDef ? '' : btn('setdefmkpreset:' + encName, '设为默认', 'link')) +
+        btn('editmkpreset:' + encName, '编辑', 'link') +
+        btn('delmkpreset:' + encName, '移除', 'link', '从下拉列表移除该预设', names.length <= 1) +
+        '</div></div>'
+      )
+    })
+    .join('')
+
+  const availableCommercial = Object.keys(COMMERCIAL_MARKER_CATALOG).filter(
+    (name) => !Object.prototype.hasOwnProperty.call(presets, name),
+  )
+  const commHtml = availableCommercial.length
+    ? '<div class="dict-pills" style="margin-top:6px">' +
+      availableCommercial
+        .map(
+          (name) =>
+            '<button type="button" class="outline" data-act="addcommmkpreset:' +
+            encodeURIComponent(name) +
+            '" title="' +
+            esc(COMMERCIAL_MARKER_CATALOG[name].join(', ') + ' kDa') +
+            '">+ ' +
+            esc(name) +
+            '</button>',
+        )
+        .join('') +
+      '</div>'
+    : '<div style="font-size:12px;color:var(--muted);margin-top:6px">内置商品化 Marker 目录已全部加入当前列表。</div>'
+
+  const editing = editName && Object.prototype.hasOwnProperty.call(presets, editName) ? editName : ''
+  const editVals = editing ? (presets[editing] || []).join(', ') : ''
+  dialog(
+    'Marker 预设管理（商品化与自定义梯带）',
+    '<div class="dict-sec">' +
+      '<div class="lineup"><b>当前可用 Marker 预设（换图与下次打开均保持默认）</b>' +
+      btn('resetmkpresets', '恢复默认列表', 'link') +
+      '</div>' +
+      '<div class="dict-map-list" style="margin-top:8px;max-height:220px;overflow:auto">' +
+      rowsHtml +
+      '</div></div>' +
+      '<div class="dict-sec" style="margin-top:14px">' +
+      '<b>一键添加常见商品化 Marker</b>' +
+      commHtml +
+      '</div>' +
+      '<div class="dict-sec" style="margin-top:14px">' +
+      '<b>' + (editing ? '编辑预设：' + esc(editing) : '新建自定义 Marker 预设') + '</b>' +
+      '<input id="mk-preset-orig" type="hidden" value="' + esc(editing) + '">' +
+      '<div class="row" style="margin-top:8px;gap:8px">' +
+      '<input id="mk-preset-name" type="text" class="txt" placeholder="预设名称，如 Thermo 26619 / 实验室自配" value="' + esc(editing) + '" style="flex:1">' +
+      '</div>' +
+      '<div class="row" style="margin-top:8px;gap:8px">' +
+      '<input id="mk-preset-kdas" type="text" class="txt" placeholder="梯带 kDa（逗号或空格分隔，自动降序去重），如 250, 150, 100, 75, 50, 37, 25, 20, 15, 10" value="' + esc(editVals) + '" style="flex:1">' +
+      btn('savemkpreset', editing ? '保存修改' : '保存并设为默认', 'primary') +
+      '</div>' +
+      '<small style="display:block;margin-top:6px;color:var(--muted)">提示：可在下方新建实验室常用或自配梯度，也可直接点「编辑」修改任意已有预设的 kDa 列表。</small>' +
+      '</div>',
+    true,
+  )
+}
+
 function repairTruncatedSourceFolder(panel = s) {
   if (!panel) return ''
   const pFiles = files.filter((f) => panel.fileIds?.includes(f.id))
@@ -10707,6 +10862,8 @@ function run(action) {
   } else if (a === 'nudge') {
     if (!draft) return
     draft.nudgeStep = Number(v) || 1
+    prefs.nudgeStep = draft.nudgeStep
+    savePrefs()
     refreshAsideOnly()
     return
   } else if (a === 'cropzoom') {
@@ -10720,10 +10877,12 @@ function run(action) {
     return
   } else if (a === 'togglewheelzoom') {
     cropWheelZoom = !cropWheelZoom
+    prefs.cropWheelZoom = cropWheelZoom
+    savePrefs()
     for (const b of $$('[data-act=togglewheelzoom]')) {
       b.className = cropWheelZoom ? 'blue' : 'outline'
     }
-    toast(cropWheelZoom ? '已开启图片区滚轮直接缩放' : '已关闭直接滚轮缩放（仍支持触控板双指捏合 / ⌘+滚轮）')
+    toast(cropWheelZoom ? '已开启图片区滚轮直接缩放（已记住默认）' : '已关闭直接滚轮缩放（仍支持触控板双指捏合 / ⌘+滚轮）')
     return
   } else if (a === 'toggleexpand') {
     cropExpandSide = cropExpandSide === v ? null : v
@@ -10969,8 +11128,105 @@ function run(action) {
   } else if (a === 'pickkda') {
     if (!draft) return
     draft.markerPickKda = Number(v)
+    prefs.markerPickKda = draft.markerPickKda
+    savePrefs()
     setDraftTool('marker', true)
     refreshAsideOnly()
+    return
+  } else if (a === 'openmkpresets') {
+    openMarkerPresetDialog()
+    return
+  } else if (a === 'editmkpreset') {
+    openMarkerPresetDialog(decodeURIComponent(v || ''))
+    return
+  } else if (a === 'setdefmkpreset') {
+    const name = decodeURIComponent(v || '')
+    if (!Object.prototype.hasOwnProperty.call(prefs.markerPresets, name)) return
+    prefs.markerPreset = name
+    prefs.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, name, prefs.markerPickKda)
+    savePrefs()
+    if (draft) {
+      draft.markerPreset = name
+      draft.markerPickKda = prefs.markerPickKda
+      refreshAsideOnly()
+    }
+    openMarkerPresetDialog()
+    toast('已将「' + name + '」设为默认 Marker 预设')
+    return
+  } else if (a === 'addcommmkpreset') {
+    const name = decodeURIComponent(v || '')
+    const vals = COMMERCIAL_MARKER_CATALOG[name]
+    if (!vals) return
+    prefs.markerPresets[name] = [...vals]
+    customPresets = prefs.markerPresets
+    prefs.markerPreset = name
+    prefs.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, name, prefs.markerPickKda)
+    savePrefs()
+    if (draft) {
+      draft.markerPreset = name
+      draft.markerPickKda = prefs.markerPickKda
+      refreshAsideOnly()
+    }
+    openMarkerPresetDialog()
+    toast('已添加「' + name + '」并设为默认')
+    return
+  } else if (a === 'delmkpreset') {
+    const name = decodeURIComponent(v || '')
+    const keys = Object.keys(prefs.markerPresets)
+    if (keys.length <= 1 || !Object.prototype.hasOwnProperty.call(prefs.markerPresets, name)) return
+    delete prefs.markerPresets[name]
+    customPresets = prefs.markerPresets
+    if (prefs.markerPreset === name) {
+      prefs.markerPreset = resolveDefaultMarkerPreset(prefs.markerPresets, '')
+      prefs.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, prefs.markerPreset, prefs.markerPickKda)
+    }
+    savePrefs()
+    if (draft) {
+      if (draft.markerPreset === name) {
+        draft.markerPreset = prefs.markerPreset
+        draft.markerPickKda = prefs.markerPickKda
+      }
+      refreshAsideOnly()
+    }
+    openMarkerPresetDialog()
+    toast('已移除「' + name + '」')
+    return
+  } else if (a === 'savemkpreset') {
+    const orig = ($('#mk-preset-orig')?.value || '').trim()
+    const name = ($('#mk-preset-name')?.value || '').trim()
+    const kdasText = ($('#mk-preset-kdas')?.value || '').trim()
+    if (!name) return toast('请先输入 Marker 预设名称')
+    const parsed = parseMarkerLadderList(kdasText)
+    if (!parsed.length && name !== '自定义') return toast('请输入至少一个有效 kDa 数值（1–2000，用逗号或空格分隔）')
+    if (orig && orig !== name && Object.prototype.hasOwnProperty.call(prefs.markerPresets, orig)) {
+      delete prefs.markerPresets[orig]
+    }
+    prefs.markerPresets[name] = parsed
+    customPresets = prefs.markerPresets
+    prefs.markerPreset = name
+    prefs.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, name, prefs.markerPickKda)
+    savePrefs()
+    if (draft) {
+      draft.markerPreset = name
+      draft.markerPickKda = prefs.markerPickKda
+      refreshAsideOnly()
+    }
+    openMarkerPresetDialog()
+    toast(orig ? '已更新「' + name + '」并设为默认' : '已保存自定义预设「' + name + '」并设为默认')
+    return
+  } else if (a === 'resetmkpresets') {
+    prefs.markerPresets = cloneDefaultMarkerPresets()
+    customPresets = prefs.markerPresets
+    prefs.markerPreset = resolveDefaultMarkerPreset(prefs.markerPresets, prefs.markerPreset)
+    prefs.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, prefs.markerPreset, prefs.markerPickKda)
+    savePrefs()
+    if (draft) {
+      draft.markerPreset = resolveDefaultMarkerPreset(prefs.markerPresets, draft.markerPreset)
+      draft.markerPickKda = resolveDefaultMarkerPickKda(prefs.markerPresets, draft.markerPreset, draft.markerPickKda)
+      refreshAsideOnly()
+    }
+    openMarkerPresetDialog()
+    toast('已恢复默认商品化 Marker 列表')
     return
   } else if (a === 'delmk') {
     if (!draft) return
@@ -11761,17 +12017,26 @@ document.oninput = (e) => {
       draft.markerPreset = v
       const vals = customPresets[v] || []
       if (vals.length && !vals.includes(Number(draft.markerPickKda))) draft.markerPickKda = vals[0]
+      prefs.markerPreset = v
+      if (Number(draft.markerPickKda) > 0) prefs.markerPickKda = Number(draft.markerPickKda)
+      savePrefs()
       setDraftTool('marker', true)
       refreshAsideOnly()
       return
     }
     if (key === 'mkpick') {
       draft.markerPickKda = v === '' ? '' : +v
+      if (Number(draft.markerPickKda) > 0 && Number(draft.markerPickKda) <= 2000) {
+        prefs.markerPickKda = Number(draft.markerPickKda)
+        savePrefs()
+      }
       setDraftTool('marker', true)
       return
     }
     if (key === 'mkside') {
       draft.markerRefSide = v
+      prefs.markerRefSide = v
+      savePrefs()
       updateOverlaysOnly()
       refreshAsideOnly()
       return

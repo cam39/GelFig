@@ -22,6 +22,9 @@ import {
   normalizeConditionRow,
   defaultLabNotes,
   normalizeGroupName,
+  COMMERCIAL_MARKER_CATALOG,
+  MARKER_PRESETS,
+  parseMarkerLadderList,
   COLOR_PALETTES,
   applyLinearAdjust,
   describeDisplayAdjust,
@@ -1976,6 +1979,23 @@ test('analyzeEclSampleLanes respects leveling rotation (3.5 deg) and recovers fa
   const leveledBox = { x: 205, y: 315, w: 560, h: 90 }
   const fit = analyzeEclSampleLanes({ w, h, pixels: orig }, leveledBox, lev, { isLoadingControl: true })
   assert.equal(fit.lanes, 6, 'Must count all 6 lanes accurately under 3.5° leveling with weak outer band')
+})
+
+test('marker presets catalog, ladder parser & user default persistence', () => {
+  assert.ok(COMMERCIAL_MARKER_CATALOG['GenStar M221'].includes(45))
+  assert.ok(COMMERCIAL_MARKER_CATALOG['Vazyme MP102'].includes(40))
+  assert.ok(Object.keys(COMMERCIAL_MARKER_CATALOG).length >= 8)
+  assert.ok(Object.prototype.hasOwnProperty.call(MARKER_PRESETS, 'Vazyme MP102'))
+  assert.deepEqual(
+    parseMarkerLadderList('10, 25， 50 / 100; 150 250 100 -5 0 9999 abc'),
+    [250, 150, 100, 50, 25, 10],
+  )
+  const appSrc = fs.readFileSync(new URL('../src/app.js', import.meta.url), 'utf8')
+  assert.ok(appSrc.includes('openMarkerPresetDialog'), 'Marker preset management modal must exist')
+  assert.ok(appSrc.includes('prefs.markerPreset'), 'User default Marker preset must persist in prefs')
+  assert.ok(appSrc.includes('prefs.markerPresets'), 'Custom and commercial Marker presets must persist in prefs')
+  assert.ok(appSrc.includes('prefs.nudgeStep'), 'Nudge step preference must persist in prefs')
+  assert.ok(appSrc.includes('prefs.cropWheelZoom'), 'Crop wheel zoom preference must persist in prefs')
 })
 
 if (process.env.GF_TEST_DATA)
