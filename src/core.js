@@ -566,21 +566,22 @@ export function parseTargetKDaList(v) {
 
 export function primaryTargetKDa(row) {
   if (!row) return null
+  const list = parseTargetKDaList(row.targetKDa)
+  if (list.length) return Math.max(...list)
   const bandKdas = Array.isArray(row.bands)
     ? row.bands.map((b) => parseTargetKDa(b?.kda)).filter((n) => n !== null)
     : []
-  if (bandKdas.length) return Math.max(...bandKdas)
-  const list = parseTargetKDaList(row.targetKDa)
-  return list.length ? Math.max(...list) : null
+  return bandKdas.length ? Math.max(...bandKdas) : null
 }
 
 export function formatTargetKDaList(row) {
   if (!row) return ''
+  const list = parseTargetKDaList(row.targetKDa)
+  if (list.length) return list.map((n) => String(n)).join(', ')
   const bandKdas = Array.isArray(row.bands)
     ? row.bands.map((b) => parseTargetKDa(b?.kda)).filter((n) => n !== null)
     : []
-  const list = bandKdas.length ? bandKdas : parseTargetKDaList(row.targetKDa)
-  return list.map((n) => (Number.isInteger(n) ? String(n) : String(n))).join(', ')
+  return bandKdas.map((n) => String(n)).join(', ')
 }
 
 export function inferRowKDaFromMarkers(row) {
@@ -791,6 +792,7 @@ export function normalizeConditionRow(c, count = 6) {
   const kind = ['text', 'dots', 'wedge-inc', 'wedge-dec'].includes(c?.kind) ? c.kind : 'text'
   return {
     name: String(c?.name ?? ''),
+    titleColor: String(c?.titleColor ?? ''),
     values,
     colors,
     merge,
@@ -1408,4 +1410,62 @@ export function computeWorkingReagent(totalWells, wrPerWell = 200, extraFactor =
     reagentAMl: reagentAUl / 1000,
     reagentBUl,
   }
+}
+
+// Curated biological cleavage / isoform dual-band naming conventions (never fabricate -FL/-N for unknown proteins)
+export const BUILTIN_DUAL_BAND_PRESETS = {
+  gsdmd: ['GSDMD-FL', 'GSDMD-N'],
+  gsdme: ['GSDME-FL', 'GSDME-N'],
+  dfna5: ['GSDME-FL', 'GSDME-N'],
+  'caspase-1': ['Pro-Caspase-1', 'Caspase-1 p20'],
+  casp1: ['Pro-Caspase-1', 'Caspase-1 p20'],
+  'casp-1': ['Pro-Caspase-1', 'Caspase-1 p20'],
+  'caspase-3': ['Pro-Caspase-3', 'Cleaved Caspase-3'],
+  casp3: ['Pro-Caspase-3', 'Cleaved Caspase-3'],
+  'casp-3': ['Pro-Caspase-3', 'Cleaved Caspase-3'],
+  'caspase-8': ['Pro-Caspase-8', 'Cleaved Caspase-8'],
+  casp8: ['Pro-Caspase-8', 'Cleaved Caspase-8'],
+  'casp-8': ['Pro-Caspase-8', 'Cleaved Caspase-8'],
+  'caspase-9': ['Pro-Caspase-9', 'Cleaved Caspase-9'],
+  casp9: ['Pro-Caspase-9', 'Cleaved Caspase-9'],
+  'casp-9': ['Pro-Caspase-9', 'Cleaved Caspase-9'],
+  'il-1β': ['Pro-IL-1β', 'IL-1β p17'],
+  'il-1b': ['Pro-IL-1β', 'IL-1β p17'],
+  il1b: ['Pro-IL-1β', 'IL-1β p17'],
+  il1β: ['Pro-IL-1β', 'IL-1β p17'],
+  'il-18': ['Pro-IL-18', 'Mature IL-18'],
+  il18: ['Pro-IL-18', 'Mature IL-18'],
+  lc3: ['LC3-I', 'LC3-II'],
+  lc3b: ['LC3-I', 'LC3-II'],
+  'lc3a/b': ['LC3-I', 'LC3-II'],
+  parp: ['PARP', 'Cleaved PARP'],
+  parp1: ['PARP', 'Cleaved PARP'],
+  'parp-1': ['PARP', 'Cleaved PARP'],
+  bid: ['Bid', 'tBid'],
+}
+
+export function resolveDualBandSuggestion(baseLabel, count = 2, customMap = {}) {
+  const n = Math.max(1, Math.round(Number(count) || 2))
+  const key = String(baseLabel || '').trim().toLowerCase()
+  if (key && customMap && typeof customMap === 'object') {
+    const entry = customMap[key]
+    if (entry && typeof entry === 'object' && !Array.isArray(entry) && entry.skip) {
+      return { names: [], source: 'user', skipPrompt: true }
+    }
+    if (Array.isArray(entry) && entry.length) {
+      const names = Array.from({ length: n }, (_, i) => String(entry[i] ?? ''))
+      if (names.some((x) => x.trim())) return { names, source: 'user', skipPrompt: false }
+    }
+  }
+  if (n === 2 && key) {
+    if (BUILTIN_DUAL_BAND_PRESETS[key]) {
+      return { names: [...BUILTIN_DUAL_BAND_PRESETS[key]], source: 'builtin', skipPrompt: false }
+    }
+    for (const [k, pair] of Object.entries(BUILTIN_DUAL_BAND_PRESETS)) {
+      if (k.length >= 4 && key.includes(k)) {
+        return { names: [...pair], source: 'builtin', skipPrompt: false }
+      }
+    }
+  }
+  return { names: Array.from({ length: n }, () => ''), source: 'none', skipPrompt: false }
 }

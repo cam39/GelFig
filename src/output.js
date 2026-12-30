@@ -123,6 +123,7 @@ function getNamedBands(r) {
 
 function normCond(c, count) {
   const title = c?.name ?? c?.title ?? ''
+  const titleColor = String(c?.titleColor ?? '')
   const cells = Array.from({ length: count }, (_, i) => String(c?.values?.[i] ?? c?.cells?.[i] ?? ''))
   const colors = Array.from({ length: count }, (_, i) => String(c?.colors?.[i] ?? ''))
   const noLineCells = Array.from({ length: count }, (_, i) => Boolean(c?.noLineCells?.[i]))
@@ -131,7 +132,7 @@ function normCond(c, count) {
   const line = c?.line || (legacySpan ? 'rule' : 'none')
   const angle = c?.angle === 90 ? 90 : c?.angle === 45 ? 45 : 0
   const kind = ['text', 'dots', 'wedge-inc', 'wedge-dec', 'scale'].includes(c?.kind) ? c.kind : 'text'
-  return { title, cells, colors, noLineCells, merge, line, angle, kind }
+  return { title, titleColor, cells, colors, noLineCells, merge, line, angle, kind }
 }
 
 function hexToRgb01(hex) {
@@ -330,26 +331,70 @@ export function scene(s, cache) {
   }
 
   // Unified lane header rows (keep original index for double-click sync)
+  const splitHeaderLines = (raw) =>
+    String(raw || '')
+      .split(/\r?\n|\\n|\\\\/)
+      .map((part) => part.trim())
+      .filter(Boolean)
   const shown = conds
     .map((c, origIdx) => ({ ...c, origIdx }))
     .filter((c) => c.cells.some(Boolean) || c.title)
   shown.forEach((c, j) => {
     const is45 = c.angle === 45 && c.kind === 'text'
     const is90 = c.angle === 90 && c.kind === 'text'
+    const isHorizText = c.kind === 'text' && !is45 && !is90
+    let horizSpans = null
+    let rowFontSize = f
+    let maxLines = 1
+    let lineStep = f * 1.18
+    if (isHorizText) {
+      horizSpans = []
+      let minScale = 1
+      for (let i = 0; i < s.count; i++) {
+        let end = i
+        const val = c.cells[i] || ''
+        if (c.merge && val) {
+          while (end < s.count - 1 && c.cells[end + 1] === val) end++
+        }
+        const cw = lane * (end - i + 1)
+        const lines = val ? splitHeaderLines(val) : []
+        if (lines.length > maxLines) maxLines = lines.length
+        for (const ln of lines) {
+          const rawW = len(ln, f, false)
+          if (rawW > 0) {
+            minScale = Math.min(minScale, Math.max(1, cw - 1) / rawW)
+          }
+        }
+        horizSpans.push({
+          i,
+          end,
+          val,
+          lines,
+          cw,
+          cx: x + lane * i + cw / 2,
+          col: c.colors[i] || '#000000',
+        })
+        i = end
+      }
+      rowFontSize = Math.floor(f * Math.min(1, Math.max(0.45, minScale)) * 1000) / 1000
+      lineStep = rowFontSize * 1.18
+    }
     if (is90) {
-      const maxVertH = Math.max(f * 1.8, ...c.cells.map((v) => len(v) + f * 0.5))
+      const maxVertH = Math.max(f * 1.6, ...c.cells.map((v) => len(v) + f * 0.05))
       y += maxVertH
     } else if (is45) {
       const maxTiltedH = Math.max(f * 1.6, ...c.cells.map((v) => len(v) * 0.72 + f * 0.5))
       y += maxTiltedH
     } else if (c.kind === 'wedge-inc' || c.kind === 'wedge-dec') {
       y += f * 0.75
+    } else if (isHorizText) {
+      y += f * 0.62 + (maxLines - 1) * lineStep
     } else {
       y += f * 0.62
     }
 
     if (c.title) {
-      text(c.title, x - 4, y, 'right', Infinity, { condRow: c.origIdx, condCol: -1 })
+      text(c.title, x - 4, y, 'right', Infinity, { color: c.titleColor || '#000000', condRow: c.origIdx, condCol: -1 })
     }
 
     if (c.kind === 'scale') {
@@ -364,16 +409,17 @@ export function scene(s, cache) {
         line(cx, axisY, cx, axisY + 2.6, 0.55)
       }
     } else if (c.kind === 'dots') {
-      const rDot = Math.max(1.8, Math.min(lane * 0.24, f * 0.34))
+      const rDot = Math.max(1.1, Math.min(lane * 0.17, f * 0.23))
+      const dotStroke = Number(Math.max(0.42, rDot * 0.28).toFixed(2))
       for (let i = 0; i < s.count; i++) {
         const val = (c.cells[i] || '').trim()
         if (!val) continue
         const cx = x + lane * (i + 0.5)
         const col = c.colors[i] || '#000000'
         if (val === '+' || val === '1' || val === '●' || val.toLowerCase() === 'y') {
-          circle(cx, y, rDot, col, col, 0.6)
+          circle(cx, y, rDot, col, col, dotStroke)
         } else if (val === '-' || val === '0' || val === '○' || val.toLowerCase() === 'n') {
-          circle(cx, y, rDot, 'none', col, 0.65)
+          circle(cx, y, rDot, 'none', col, dotStroke)
         } else {
           text(val, cx, y, 'center', lane - 1, { color: col })
         }
@@ -414,22 +460,40 @@ export function scene(s, cache) {
         i = end
       }
     } else {
-      for (let i = 0; i < s.count; i++) {
-        let end = i
-        const val = c.cells[i] || ''
-        if (c.merge && val) {
-          while (end < s.count - 1 && c.cells[end + 1] === val) end++
-        }
-        const cw = lane * (end - i + 1)
-        const cx = x + lane * i + cw / 2
-        const col = c.colors[i] || '#000000'
+      const spans =
+        isHorizText && horizSpans
+          ? horizSpans
+          : (() => {
+              const list = []
+              for (let i = 0; i < s.count; i++) {
+                let end = i
+                const val = c.cells[i] || ''
+                if (c.merge && val) {
+                  while (end < s.count - 1 && c.cells[end + 1] === val) end++
+                }
+                const cw = lane * (end - i + 1)
+                list.push({ i, end, val, lines: val ? [val] : [], cw, cx: x + lane * i + cw / 2, col: c.colors[i] || '#000000' })
+                i = end
+              }
+              return list
+            })()
+      for (const sp of spans) {
+        const { i, end, val, lines, cw, cx, col } = sp
         if (val) {
           if (is90) {
-            text(val, cx, y - f * 0.15, 'left', Infinity, { color: col, angle: -90, condRow: c.origIdx, condCol: i })
+            text(val, cx, y + f * 0.28, 'left', Infinity, { color: col, angle: -90, condRow: c.origIdx, condCol: i })
           } else if (is45) {
             text(val, cx - f * 0.25, y - f * 0.2, 'left', Infinity, { color: col, angle: -45, condRow: c.origIdx, condCol: i })
           } else {
-            text(val, cx, y, 'center', cw - 1, { color: col, condRow: c.origIdx, condCol: i })
+            for (let li = 0; li < lines.length; li++) {
+              const ly = y - (lines.length - 1 - li) * lineStep
+              text(lines[li], cx, ly, 'center', cw - 1, {
+                size: rowFontSize,
+                color: col,
+                condRow: c.origIdx,
+                condCol: i,
+              })
+            }
           }
         }
         if (val && (c.line === 'rule' || c.line === 'bracket')) {
@@ -441,10 +505,10 @@ export function scene(s, cache) {
             } else if (!hasLine && segStart >= 0) {
               const segEnd = k - 1
               if (c.line === 'rule') {
-                const ly = y + f * (is45 || is90 ? 0.32 : 0.68)
+                const ly = y + f * (is45 ? 0.32 : 0.68)
                 line(x + lane * segStart + 1.2, ly, x + lane * (segEnd + 1) - 1.2, ly, 0.5)
               } else {
-                const ly = y + f * (is45 || is90 ? 0.3 : 0.62)
+                const ly = y + f * (is45 ? 0.3 : 0.62)
                 const bx1 = x + lane * segStart + 1.5
                 const bx2 = x + lane * (segEnd + 1) - 1.5
                 line(bx1, ly, bx2, ly, 0.5)
@@ -455,7 +519,6 @@ export function scene(s, cache) {
             }
           }
         }
-        i = end
       }
     }
 
@@ -874,9 +937,10 @@ export function svg(sc, selected = -1, opts = {}) {
     const pos = ' x="' + o.x + '" y="' + o.y + '"'
     const rect = pos + ' width="' + o.w + '" height="' + o.h + '"'
     if (o.type === 'text') {
-      const ty = o.angle === -90 ? o.y : o.y + o.size * 0.34
+      const tx = o.angle === -90 ? o.x + o.size * 0.36 : o.x
+      const ty = o.angle === -90 ? (o.align === 'left' ? o.y + o.size * 0.06 : o.y) : o.y + o.size * 0.34
       const anchor = { left: 'start', center: 'middle', right: 'end' }[o.align]
-      const tf = o.angle ? ' transform="rotate(' + o.angle + ' ' + o.x + ' ' + ty + ')"' : ''
+      const tf = o.angle ? ' transform="rotate(' + o.angle + ' ' + tx + ' ' + ty + ')"' : ''
       const fillAttr = o.color && o.color !== '#000000' ? ' fill="' + esc(o.color) + '"' : ''
       const boldAttr = o.bold ? ' font-weight="bold"' : ''
       const italicAttr = o.italic ? ' font-style="italic"' : ''
@@ -902,7 +966,7 @@ export function svg(sc, selected = -1, opts = {}) {
           : esc(o.str)
       out +=
         '<text x="' +
-        o.x +
+        tx +
         '" y="' +
         ty +
         '" text-anchor="' +
@@ -1695,6 +1759,140 @@ async function caption(doc, page, text, y, max = 540, bold = false, sizePx = 10,
   cv.width = 0
 }
 
+// Wrap a paragraph (supporting explicit \n, CJK characters, and ASCII words) into lines that fit maxW
+export function wrapTextLines(text, maxW, measureFn, firstLineMaxW = maxW) {
+  const limit0 = Math.max(10, firstLineMaxW)
+  const limitN = Math.max(10, maxW)
+  const paras = String(text || '').split(/\r?\n/)
+  const out = []
+  for (const para of paras) {
+    if (!para) {
+      out.push('')
+      continue
+    }
+    const tokens = para.match(/[A-Za-z0-9._/%+\-]+|\s+|./g) || [para]
+    let cur = ''
+    const curLimit = () => (out.length === 0 ? limit0 : limitN)
+    for (const tok of tokens) {
+      const lim = curLimit()
+      if (!cur) {
+        const trimmed = tok.trimStart()
+        if (!trimmed) continue
+        if (measureFn(trimmed) <= lim) {
+          cur = trimmed
+        } else {
+          // Single token wider than maxW: split by character
+          let chunk = ''
+          for (const ch of trimmed) {
+            if (chunk && measureFn(chunk + ch) > curLimit()) {
+              out.push(chunk)
+              chunk = ch
+            } else {
+              chunk += ch
+            }
+          }
+          cur = chunk
+        }
+      } else if (measureFn(cur + tok) <= lim) {
+        cur += tok
+      } else {
+        out.push(cur.trimEnd())
+        const nextTok = tok.trimStart()
+        if (!nextTok) {
+          cur = ''
+        } else if (measureFn(nextTok) <= curLimit()) {
+          cur = nextTok
+        } else {
+          let chunk = ''
+          for (const ch of nextTok) {
+            if (chunk && measureFn(chunk + ch) > curLimit()) {
+              out.push(chunk)
+              chunk = ch
+            } else {
+              chunk += ch
+            }
+          }
+          cur = chunk
+        }
+      }
+    }
+    if (cur) out.push(cur.trimEnd())
+  }
+  return out.length ? out : ['']
+}
+
+async function captionWrapped(
+  doc,
+  page,
+  text,
+  topY,
+  max = 540,
+  bold = false,
+  sizePx = 9.5,
+  x = 28,
+  prefixBold = '',
+) {
+  const lineH = sizePx * 1.48
+  if (typeof document === 'undefined') {
+    const estMeasure = (s) => {
+      let w = 0
+      for (const ch of String(s || '')) w += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? sizePx : sizePx * 0.56
+      return w
+    }
+    const prefixW = prefixBold ? estMeasure(prefixBold) : 0
+    const lines = wrapTextLines(text, max, estMeasure, Math.max(40, max - prefixW))
+    const blockH = lines.length * lineH + sizePx * 0.25
+    lines.forEach((ln, li) => {
+      const full = li === 0 && prefixBold ? prefixBold + ln : ln
+      page.drawText(asciiFallback(full), { x, y: topY - (li + 1) * lineH + sizePx * 0.3, size: sizePx * 0.9 })
+    })
+    return blockH
+  }
+  const fontFamily = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif'
+  const regularFont = (bold ? 'bold ' : '') + sizePx + 'px ' + fontFamily
+  const boldFont = 'bold ' + sizePx + 'px ' + fontFamily
+  const mCv = document.createElement('canvas')
+  const mCtx = mCv.getContext('2d')
+  let prefixW = 0
+  if (prefixBold) {
+    mCtx.font = boldFont
+    prefixW = mCtx.measureText(prefixBold).width
+  }
+  mCtx.font = regularFont
+  const measureFn = (s) => mCtx.measureText(s).width
+  const firstMax = prefixBold ? Math.max(40, max - prefixW) : max
+  const lines = wrapTextLines(text, max, measureFn, firstMax)
+  mCv.width = 0
+
+  const blockH = lines.length * lineH + sizePx * 0.25
+  const cv = document.createElement('canvas')
+  cv.width = Math.ceil(max * 4)
+  cv.height = Math.ceil(blockH * 4)
+  const ctx = cv.getContext('2d')
+  ctx.scale(4, 4)
+  ctx.fillStyle = '#192238'
+  lines.forEach((ln, li) => {
+    const by = li * lineH + sizePx * 1.08
+    if (li === 0 && prefixBold) {
+      ctx.font = boldFont
+      ctx.fillText(prefixBold, 0, by)
+      ctx.font = regularFont
+      ctx.fillText(ln, prefixW, by)
+    } else {
+      ctx.font = regularFont
+      ctx.fillText(ln, 0, by)
+    }
+  })
+  page.drawImage(await doc.embedPng(cv.toDataURL()), {
+    x,
+    y: topY - blockH,
+    width: max,
+    height: blockH,
+  })
+  cv.width = 0
+  return blockH
+}
+
 // Compute membrane-focused view box (keeps all 4 membrane edges + Marker ladder + crop box + padding,
 // trimming only the vast black empty camera background around the membrane).
 export function computeMembraneViewBox(r, imgW, imgH) {
@@ -1854,13 +2052,25 @@ export async function labReportPdf(panel, sc, antibodies = []) {
     (panel.name || 'Panel A') +
     (panel.cellLine ? '  ·  ' + richTextPlain(panel.cellLine) : '') +
     (ln.date ? '  (' + ln.date + ')' : '')
-  await caption(doc, page, title, 804, 540, true, 13)
-  page.drawLine({
-    start: { x: 28, y: 798 },
-    end: { x: 568, y: 798 },
+  let curPage = page
+  let curY = 816
+  const titleH = await captionWrapped(doc, curPage, title, curY, 540, true, 13, 28)
+  curY -= titleH + 5
+  curPage.drawLine({
+    start: { x: 28, y: curY },
+    end: { x: 568, y: curY },
     thickness: 0.8,
     color: rgb(0.2, 0.38, 0.92),
   })
+  curY -= 12
+
+  const ensureSpace = (minY = 85) => {
+    if (curY < minY) {
+      curPage = doc.addPage([596, 842])
+      curPage.drawRectangle({ x: 0, y: 0, width: 596, height: 842, color: rgb(1, 1, 1) })
+      curY = 812
+    }
+  }
 
   let fields = []
   if (Array.isArray(ln._schema) && ln._schema.length) {
@@ -1900,22 +2110,23 @@ export async function labReportPdf(panel, sc, antibodies = []) {
     ].filter(([, v]) => v && String(v).trim())
   }
 
-  let curY = 776
   if (!fields.length) {
-    await caption(
+    const h = await captionWrapped(
       doc,
-      page,
+      curPage,
       '（未填写实验详情，可在组图工具栏「实验详情」中补充）',
       curY,
       540,
       false,
       9.5,
+      28,
     )
-    curY -= 20
+    curY -= h + 4
   } else {
     for (const [k, v] of fields) {
-      await caption(doc, page, k + '：' + v, curY, 540, false, 9.5)
-      curY -= 17
+      ensureSpace(90)
+      const h = await captionWrapped(doc, curPage, v, curY, 540, false, 9.5, 28, k + '：')
+      curY -= h + 3.5
     }
   }
 
@@ -1930,9 +2141,11 @@ export async function labReportPdf(panel, sc, antibodies = []) {
   }
   if (usedAbs.length) {
     curY -= 4
-    await caption(doc, page, '本次实验所用抗体：', curY, 540, true, 9.5)
-    curY -= 16
-    for (const ab of usedAbs.slice(0, 8)) {
+    ensureSpace(80)
+    const abHeadH = await captionWrapped(doc, curPage, '本次实验所用抗体：', curY, 540, true, 9.5, 28)
+    curY -= abHeadH + 2
+    for (const ab of usedAbs.slice(0, 12)) {
+      ensureSpace(65)
       const desc = [
         ab.protein,
         ab.brand,
@@ -1942,18 +2155,24 @@ export async function labReportPdf(panel, sc, antibodies = []) {
       ]
         .filter(Boolean)
         .join(' · ')
-      await caption(doc, page, '• ' + desc, curY, 540, false, 9)
-      curY -= 14
+      const h = await captionWrapped(doc, curPage, '• ' + desc, curY, 540, false, 9, 28)
+      curY -= h + 1.5
     }
   }
 
-  curY -= 6
-  page.drawLine({
-    start: { x: 28, y: curY },
-    end: { x: 568, y: curY },
-    thickness: 0.5,
-    color: rgb(0.84, 0.87, 0.91),
-  })
+  if (curY < 240) {
+    curPage = doc.addPage([596, 842])
+    curPage.drawRectangle({ x: 0, y: 0, width: 596, height: 842, color: rgb(1, 1, 1) })
+    curY = 812
+  } else {
+    curY -= 6
+    curPage.drawLine({
+      start: { x: 28, y: curY },
+      end: { x: 568, y: curY },
+      thickness: 0.5,
+      color: rgb(0.84, 0.87, 0.91),
+    })
+  }
   const availH = Math.max(120, curY - 40)
   const availW = 540
   const scale = Math.min(availW / sc.width, availH / sc.height, 1.8)
@@ -1961,7 +2180,7 @@ export async function labReportPdf(panel, sc, antibodies = []) {
   const drawH = sc.height * scale
   const ox = 28 + (availW - drawW) / 2
   const oy = curY - 12 - drawH
-  await drawSceneOnPdfPage(doc, page, sc, ox, oy, scale)
+  await drawSceneOnPdfPage(doc, curPage, sc, ox, oy, scale)
 
   return new Blob([await doc.save()], { type: 'application/pdf' })
 }
@@ -2722,8 +2941,8 @@ export async function panelPsd(sc, opts = {}) {
     const rad = ((o.angle || 0) * Math.PI) / 180
     const cos = Math.cos(rad)
     const sin = Math.sin(rad)
-    const tx = o.x * scale
-    const ty = (o.y + o.size * 0.35) * scale
+    const tx = (o.angle === -90 ? o.x + o.size * 0.36 : o.x) * scale
+    const ty = (o.angle === -90 ? (o.align === 'left' ? o.y + o.size * 0.06 : o.y) : o.y + o.size * 0.35) * scale
     const psFontSize = Number((o.size * scale).toFixed(2))
 
     const layer = {

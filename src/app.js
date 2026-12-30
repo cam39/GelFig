@@ -40,6 +40,7 @@ import {
   fitBcaCurve,
   computeBcaSamples,
   computeWorkingReagent,
+  resolveDualBandSuggestion,
 } from './core.js'
 import {
   ARCHIVE_STATUSES,
@@ -678,6 +679,7 @@ const fonts = ['Arial', 'Helvetica', 'Calibri', 'Times New Roman']
 
 function makeCondRow({
   title = '',
+  titleColor = '',
   cells = [],
   colors = [],
   merge = false,
@@ -685,7 +687,7 @@ function makeCondRow({
   angle = 0,
   kind = 'text',
 } = {}) {
-  return { title, cells: [...cells], colors: [...colors], merge, line, angle, kind }
+  return { title, titleColor, cells: [...cells], colors: [...colors], merge, line, angle, kind }
 }
 
 function normalizeAppCond(c) {
@@ -694,6 +696,7 @@ function normalizeAppCond(c) {
   const angle = c.angle === 90 ? 90 : c.angle === 45 ? 45 : 0
   return {
     title: String(c.title ?? c.name ?? ''),
+    titleColor: String(c.titleColor ?? ''),
     cells: Array.isArray(c.cells) ? [...c.cells] : Array.isArray(c.values) ? [...c.values] : [],
     colors: Array.isArray(c.colors) ? [...c.colors] : [],
     noLineCells: Array.isArray(c.noLineCells) ? [...c.noLineCells] : [],
@@ -910,6 +913,54 @@ function saveExportPrefs() {
   } catch {}
 }
 
+const DIR_HANDLE_DB = 'gelfig-dir-handles'
+function openDirHandleDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') return resolve(null)
+    const req = indexedDB.open(DIR_HANDLE_DB, 1)
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains('handles')) req.result.createObjectStore('handles')
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+async function persistDirHandle(key, handle) {
+  if (!handle) return
+  try {
+    const db = await openDirHandleDb()
+    if (!db) return
+    const tx = db.transaction('handles', 'readwrite')
+    tx.objectStore('handles').put(handle, key)
+  } catch {}
+}
+async function restoreDirHandles() {
+  try {
+    const db = await openDirHandleDb()
+    if (!db) return
+    const allEntries = await new Promise((resolve) => {
+      const tx = db.transaction('handles', 'readonly')
+      const store = tx.objectStore('handles')
+      const keysReq = store.getAllKeys()
+      const valsReq = store.getAll()
+      tx.oncomplete = () => resolve([keysReq.result || [], valsReq.result || []])
+      tx.onerror = () => resolve([[], []])
+    })
+    const [keys, vals] = allEntries
+    keys.forEach((k, idx) => {
+      const h = vals[idx]
+      if (!h) return
+      if (k === 'src' && !importedDirHandle) importedDirHandle = h
+      else if (k === 'export' && !exportDirHandle) exportDirHandle = h
+      else if (typeof k === 'string' && k.startsWith('panel:')) {
+        const pid = k.slice(6)
+        if (pid && !panelDirHandles.has(pid)) panelDirHandles.set(pid, h)
+      }
+    })
+  } catch {}
+}
+restoreDirHandles()
+
 function saveAutosave() {
   try {
     const hasData = panels.some((p) => p.rows.length)
@@ -1064,25 +1115,25 @@ async function load(f) {
   return active.get(f.id)
 }
 
-async function entries(dt) {
+async function entries(dt, preHandlesPromise = null) {
   const out = []
   const skipped = []
   const isFileProto = location.protocol === 'file:'
   const dtItems = Array.from(dt.items || [])
 
-  // Attempt File System Access API first (works cleanly even with spaces/Unicode on supported browsers)
-  const handles = []
-  if (dtItems.some((it) => typeof it.getAsFileSystemHandle === 'function')) {
-    for (const it of dtItems) {
-      if (it.kind !== 'file') continue
-      try {
-        const h = await it.getAsFileSystemHandle()
-        if (h) handles.push(h)
-      } catch {}
-    }
+  // Attempt File System Access API first (handles MUST be requested synchronously in drop event)
+  let handles = []
+  if (preHandlesPromise) {
+    handles = (await preHandlesPromise).filter(Boolean)
+  } else if (dtItems.some((it) => typeof it.getAsFileSystemHandle === 'function')) {
+    const proms = dtItems
+      .filter((it) => it.kind === 'file' && typeof it.getAsFileSystemHandle === 'function')
+      .map((it) => Promise.resolve(it.getAsFileSystemHandle()).catch(() => null))
+    handles = (await Promise.all(proms)).filter(Boolean)
   }
   if (handles.length) {
-    async function walkHandle(h, path) {
+    const subHandles = new Map()
+    async function walkHandle(h, path, depth = 0) {
       if (h.kind === 'file') {
         if (h.name.startsWith('._') || !/\.(tiff?|gel\.json)$/i.test(h.name)) return
         try {
@@ -1095,9 +1146,10 @@ async function entries(dt) {
       }
       if (h.kind === 'directory') {
         if (!path && !importedDirHandle) importedDirHandle = h
+        if (depth <= 1) subHandles.set(h.name, h)
         try {
           for await (const [, child] of h.entries()) {
-            await walkHandle(child, path + h.name + '/')
+            await walkHandle(child, path + h.name + '/', depth + 1)
           }
         } catch {
           skipped.push(
@@ -1113,8 +1165,10 @@ async function entries(dt) {
     }
     const droppedRootDir = handles.find((h) => h && h.kind === 'directory') || null
     if (droppedRootDir) importedDirHandle = droppedRootDir
-    for (const h of handles) await walkHandle(h, '')
-    if (out.length || skipped.length) return { items: out, skipped, isFileProto, dirHandle: droppedRootDir }
+    for (const h of handles) await walkHandle(h, '', 0)
+    if (out.length || skipped.length) {
+      return { items: out, skipped, isFileProto, dirHandle: droppedRootDir, subHandles }
+    }
   }
 
   const roots = dtItems.map((i) => i.webkitGetAsEntry?.()).filter(Boolean)
@@ -1292,22 +1346,38 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
       (batchIssues.length ? ' · ' + batchIssues.length + ' 张未读入' : '')
     )
   }
-  if (inputs.length && !projects.length && (s.fileIds.length > 0 || s.rows.length > 0)) {
-    const folderName = guessFolderName(inputs)
+  const hasExisting = panels.some((p) => p.fileIds.length > 0 || p.rows.length > 0)
+  if (hasExisting && (inputs.length > 0 || projects.length > 0)) {
+    const folderName = guessFolderName(inputs.length ? inputs : projects)
     const nextLet = nextPanelLetter(panels)
-    const suggestedName = 'Panel ' + nextLet
-    pendingImport = { list, skipped, suggestedName, nextLet, folderName }
+    const suggestedName = folderName || 'Panel ' + nextLet
+    const sortedProj = [...projects].sort((a, b) => (b.file.lastModified || 0) - (a.file.lastModified || 0))
+    const latestProjName = sortedProj[0]?.file?.name || ''
+    pendingImport = { list, skipped, suggestedName, nextLet, folderName, isFileProto, hasProjects: projects.length > 0 }
+    const incomingDesc = [
+      inputs.length ? '<b>' + inputs.length + ' 张 TIFF</b>' : '',
+      projects.length ? '<b>' + projects.length + ' 个工程文件</b>' + (latestProjName ? '（' + esc(latestProjName) + '）' : '') : '',
+    ]
+      .filter(Boolean)
+      .join(' 与 ')
     dialog(
-      '导入新的一组 WB 原图？',
-      '<p>当前 <b>' +
+      inputs.length ? '导入新的 WB 原图？' : '导入工程文件？',
+      '<p>当前工作区已有 <b>' +
+        panels.length +
+        ' 个 Panel</b>（当前：<b>' +
         esc(s.name) +
-        '</b> 已有 ' +
+        '</b>，' +
         panelFiles().length +
-        ' 张原图与 ' +
+        ' 张原图 / ' +
         s.rows.length +
-        ' 行图层。新导入的 <b>' +
-        inputs.length +
-        ' 张 TIFF</b> 应如何归类？</p>' +
+        ' 行图层）。新拖入的 ' +
+        incomingDesc +
+        ' 应如何处理？</p>' +
+        (projects.length
+          ? '<p class="muted" style="margin:-4px 0 10px;font-size:12px">提示：选择「新建 Panel 导入」会将该工程恢复到新 Panel 中，<b>不会覆盖</b>现有的 ' +
+            esc(s.name) +
+            '。</p>'
+          : '') +
         field(
           '新 Panel 名称',
           '<input id="import-panel-name" type="text" class="txt" value="' +
@@ -1321,8 +1391,11 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
             btn('importpreset:both', 'Panel ' + nextLet + ' · 文件夹名', 'outline sm') +
             '</div>'
           : '') +
-        '<div class="row" style="margin-top:16px;justify-content:flex-end">' +
-        btn('importAppend', '追加到当前 Panel', 'outline') +
+        '<div class="row" style="margin-top:16px;justify-content:flex-end;flex-wrap:wrap;gap:8px">' +
+        (projects.length
+          ? btn('importReplaceProject', '替换整个工程', 'outline', '关闭现有 Panel 并按此 .gel.json 重新加载')
+          : '') +
+        (inputs.length ? btn('importAppend', '追加到当前 Panel', 'outline') : '') +
         btn('importNewPanel', '新建 Panel 导入（推荐）', 'primary') +
         '</div>',
     )
@@ -1363,6 +1436,7 @@ async function ingest(
   isFileProto = false,
   silent = false,
   issuesOut = null,
+  projectMode = 'auto',
 ) {
   const inputs = list.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._')),
     projects = list.filter((e) => /\.gel\.json$/i.test(e.file.name))
@@ -1441,11 +1515,26 @@ async function ingest(
   mode = 0
   draft = null
   render()
-  if (projects.length >= 1) {
+  if (projects.length >= 1 && projectMode !== 'skip') {
     const sortedProj = [...projects].sort((a, b) => (b.file.lastModified || 0) - (a.file.lastModified || 0))
     const latest = sortedProj[0]
     if (latest.file.size > 8000000) throw Error('工程文件过大')
-    const resMsg = await restore(JSON.parse(await latest.file.text()))
+    const projData = JSON.parse(await latest.file.text())
+    if (projectMode === 'panel' || createNewPanel) {
+      const ok = await restoreIntoSinglePanel(s, projData, latest.file.name)
+      if (!s.sourceFolder && detectedFolder) s.sourceFolder = detectedFolder
+      s.lastProjectFileName = latest.file.name
+      saveAutosave()
+      render()
+      if (issues.length) showImportIssuesDialog(issues, addedToPanel)
+      return (
+        (ok
+          ? '已新建「' + s.name + '」并恢复工程（' + latest.file.name + '），原有 Panel 已保留'
+          : '已新建「' + s.name + '」并导入 ' + addedToPanel + ' 张 TIFF（原有 Panel 已保留）') +
+        (issues.length ? ' · ' + issues.length + ' 张未读入' : '')
+      )
+    }
+    const resMsg = await restore(projData)
     for (const p of panels) {
       if (!p.sourceFolder && detectedFolder) p.sourceFolder = detectedFolder
       p.lastProjectFileName = latest.file.name
@@ -1493,16 +1582,36 @@ document.ondrop = (e) => {
   if (layerDragId || groupDragBlock !== null || condDragIdx !== null) return
   e.preventDefault()
   document.body.classList.remove('dropping')
-  if (!$('dialog').open)
+  if (!$('dialog').open) {
+    // Capture FileSystemHandles synchronously before any await (Chrome clears DataTransferItemList on microtask)
+    const dtItems = Array.from(e.dataTransfer?.items || [])
+    const preHandlesPromise = dtItems.some((it) => typeof it.getAsFileSystemHandle === 'function')
+      ? Promise.all(
+          dtItems
+            .filter((it) => it.kind === 'file' && typeof it.getAsFileSystemHandle === 'function')
+            .map((it) => Promise.resolve(it.getAsFileSystemHandle()).catch(() => null)),
+        )
+      : null
     task(async () => {
-      const { items, skipped, isFileProto, dirHandle } = await entries(e.dataTransfer)
+      const { items, skipped, isFileProto, dirHandle, subHandles } = await entries(e.dataTransfer, preHandlesPromise)
       const msg = await handleIncomingFiles(items, skipped, isFileProto)
       if (dirHandle) {
         importedDirHandle = dirHandle
-        panelDirHandles.set(s.id, dirHandle)
+        persistDirHandle('src', dirHandle)
+        for (const p of panels) {
+          const matched = p.sourceFolder && subHandles?.has(p.sourceFolder) ? subHandles.get(p.sourceFolder) : null
+          if (matched) {
+            panelDirHandles.set(p.id, matched)
+            persistDirHandle('panel:' + p.id, matched)
+          } else if (p.id === s.id || !panelDirHandles.has(p.id)) {
+            panelDirHandles.set(p.id, dirHandle)
+            persistDirHandle('panel:' + p.id, dirHandle)
+          }
+        }
       }
       return msg
     })
+  }
 }
 
 function control(key, value, title, cls = 'txt', limit = 48, placeholder = '', extra = '') {
@@ -1761,7 +1870,9 @@ function sidebar() {
     (s.sourceFolder ? ' title="源文件夹：' + esc(s.sourceFolder) + '"' : '') +
     '><div class="fileicon">' +
     ic('file', 20) +
-    '</div><div style="flex:1;min-width:0"><b>' +
+    '</div><div style="flex:1;min-width:0"><b title="' +
+    esc(s.name) +
+    '">' +
     esc(s.name) +
     '</b><small>' +
     s.count +
@@ -1815,7 +1926,7 @@ function sidebar() {
         '</span>' +
         btn(
           'row:' + r.id,
-          '<span class="thumb"><img src="' +
+          '<span class="thumb" title="双击直接进入双图裁剪"><img src="' +
             cache.get(r.id) +
             '"></span><span class="ln" title="' +
             esc((r.label || '未命名') + '（双击改名）') +
@@ -1950,7 +2061,7 @@ function buildLibraryCardsHtml(allFamilies, pFiles, effectiveFilter, query) {
           .join('') +
         '</div>'
     } else {
-      body += '<small class="path">' + esc(first.path) + '</small>'
+      body += '<small class="path" title="' + esc(first.path) + '">' + esc(first.path) + '</small>'
       for (const f of g) {
         const { auto, options } = match(f, pFiles),
           used = s.rows.some((r) => r.raw === f.id),
@@ -2035,7 +2146,7 @@ function library() {
   )
   const toolbar =
     '<div class="toolbar">' +
-    row('<strong>原图库 · ' + esc(s.name) + '</strong>' + filterBar) +
+    row('<strong title="原图库 · ' + esc(s.name) + '">原图库 · ' + esc(s.name) + '</strong>' + filterBar) +
     actions +
     '</div>'
 
@@ -2315,7 +2426,7 @@ function getHintByTool(tool) {
   return {
     crop: '选区模式：拖动框边缘/四角缩放，框内平移，框外重画；拖动橙色禁选区边缘可直接调整；方向键微调选区。',
     ruler: '调平模式：按住沿条带/膜边缘直接拉线，或轻点两下参考点；完成后自动回到选区模式（Esc 取消）。',
-    marker: '标定 Marker 模式：点击 Merge 上真实梯带标定当前 kDa（品红标注，同一侧重复标定自动覆盖）。',
+    marker: '标定 Marker 模式：点击 Merge 梯带标定当前 kDa；按 Esc、再点「完成标定 / ④ Marker」切回选区，也可直接拖蓝框边缘调整选区。',
     exclude: '禁选区模式：在画布上水平拖动框出 Marker 禁选列，松手后自动切回选区模式（Esc 或再点按钮取消）。',
   }[tool]
 }
@@ -2324,19 +2435,40 @@ function familyKey(f) {
   return f.family + '|' + f.w + 'x' + f.h
 }
 
-function suggestSubBandNames(baseLabel, bands) {
-  const base = String(baseLabel || '').trim()
-  const lower = base.toLowerCase()
-  if (bands.length === 2) {
-    if (lower === 'gsdmd') return ['GSDMD-FL', 'GSDMD-N']
-    if (lower === 'gsdme') return ['GSDME-FL', 'GSDME-N']
-    if (lower.includes('caspase-1') || lower === 'casp1') return ['Pro-Caspase-1', 'Caspase-1 p20']
-    if (lower.includes('il-1β') || lower === 'il1b') return ['Pro-IL-1β', 'IL-1β p17']
-    if (lower === 'lc3' || lower === 'lc3b') return ['LC3-I', 'LC3-II']
-    if (lower === 'parp') return ['PARP-FL', 'Cleaved PARP']
-    return [base ? base + '-FL' : 'Band 1', base ? base + '-N' : 'Band 2']
+const DUAL_BAND_MAP_KEY = 'gelfig.dualBandMap.v1'
+function loadDualBandMap() {
+  try {
+    const raw = localStorage.getItem(DUAL_BAND_MAP_KEY)
+    const parsed = raw ? JSON.parse(raw) : {}
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    return {}
   }
-  return bands.map((_, i) => (base ? base + '-' + (i + 1) : 'Band ' + (i + 1)))
+}
+function saveDualBandMap(map) {
+  try {
+    localStorage.setItem(DUAL_BAND_MAP_KEY, JSON.stringify(map || {}))
+  } catch {}
+}
+function rememberDualBandNames(baseLabel, names) {
+  const key = String(baseLabel || '').trim().toLowerCase()
+  const clean = (names || []).map((x) => String(x || '').trim())
+  if (!key || !clean.some(Boolean)) return
+  const map = loadDualBandMap()
+  map[key] = clean
+  saveDualBandMap(map)
+}
+function rememberDualBandSkip(baseLabel) {
+  const key = String(baseLabel || '').trim().toLowerCase()
+  if (!key) return
+  const map = loadDualBandMap()
+  map[key] = { skip: true }
+  saveDualBandMap(map)
+}
+
+function suggestSubBandNames(baseLabel, bands) {
+  const count = Array.isArray(bands) ? bands.length : Number(bands) || 2
+  return resolveDualBandSuggestion(baseLabel, count, loadDualBandMap()).names
 }
 
 async function openCrop(f, editId = null) {
@@ -3441,8 +3573,9 @@ function crop() {
         row(
           btn(
             'tool:marker',
-            tool === 'marker' ? '标定中' : '点选标定',
+            tool === 'marker' ? '完成标定' : '点选标定',
             tool === 'marker' ? 'blue' : 'link',
+            tool === 'marker' ? '点击结束标定并返回选区模式（也可按 Esc）' : '进入 Marker 标定模式',
           ) +
             btn(
               'importmk',
@@ -3977,7 +4110,7 @@ document.onpointerdown = (e) => {
           if (cond) {
             const isTitle = cIdx < 0
             const curVal = isTitle ? cond.title || '' : cond.cells[cIdx] || ''
-            const curColor = !isTitle ? cond.colors?.[cIdx] || '#000000' : '#000000'
+            const curColor = isTitle ? cond.titleColor || '#000000' : cond.colors?.[cIdx] || '#000000'
             const angOpts = [0, 45, 90]
               .map(
                 (ag) =>
@@ -3990,16 +4123,16 @@ document.onpointerdown = (e) => {
                 isTitle ? '行名称' : '标签文字',
                 '<input id="inline-cond-inp" type="text" class="txt" value="' +
                   esc(curVal) +
-                  '" placeholder="支持 *斜体* / ^{上标} / _{下标}" style="flex:1">',
+                  '" placeholder="支持 *斜体* / ^{上标} / _{下标}，用 \\\\ 换行" style="flex:1">',
               ) +
+                field(
+                  '文字颜色',
+                  '<input id="inline-cond-color" type="color" value="' +
+                    esc(curColor || '#000000') +
+                    '" style="width:44px;height:28px;border:1px solid var(--line);border-radius:6px">',
+                ) +
                 (!isTitle
                   ? field(
-                      '文字颜色',
-                      '<input id="inline-cond-color" type="color" value="' +
-                        esc(curColor || '#000000') +
-                        '" style="width:44px;height:28px;border:1px solid var(--line);border-radius:6px">',
-                    ) +
-                    field(
                       '该行角度',
                       '<select id="inline-cond-angle" class="txt" style="width:100px">' + angOpts + '</select>',
                     ) +
@@ -4324,6 +4457,14 @@ document.onpointerdown = (e) => {
   }
 
   if (draft.tool === 'marker') {
+    const mkBoxHit = draft.box ? hitTestCropBox(pt, draft.box, tol) : null
+    if (mkBoxHit && mkBoxHit !== 'move') {
+      pushDraftUndo()
+      const p = { x: Math.round(pt.x), y: Math.round(pt.y) }
+      drag = { kind: 'crop', mode: mkBoxHit, el, p, b: { ...draft.box }, moved: false }
+      el.setPointerCapture(e.pointerId)
+      return
+    }
     pushDraftUndo()
     const origPt = inversePoint(pt, draft.leveling)
     const rel = origPt.x / draft.f.w
@@ -5009,20 +5150,91 @@ async function commit() {
   if (s.rows.length >= 30 && !editId) throw Error('单个 panel 最多 30 行')
 
   if (detectedBands?.count >= 2 && !bands.length && !skipSplitPrompt) {
-    const names = suggestSubBandNames(label, detectedBands.bands)
-    dialog(
-      '检测到双条带，是否拆分标注？',
-      '<p>当前选区内检测到 <b>' +
-        detectedBands.count +
-        ' 条明显条带</b>（建议名称：<b>' +
-        esc(names.join(' / ')) +
-        '</b>）。是否在添加到组图前自动拆分为子条带标注？</p>' +
-        '<div class="row" style="margin-top:16px;justify-content:flex-end">' +
-        btn('commitKeepSingle', '保持单标签添加', 'outline') +
-        btn('commitWithSplit', '一键拆分并添加（推荐）', 'primary') +
-        '</div>',
-    )
-    return ''
+    const sug = resolveDualBandSuggestion(label, detectedBands.bands.length, loadDualBandMap())
+    if (!sug.skipPrompt) {
+      const base = String(label || '').trim()
+      const hasPreset = sug.source === 'user' || sug.source === 'builtin'
+      const hintText =
+        sug.source === 'user'
+          ? '已按你之前记住的命名自动预填，可直接修改：'
+          : sug.source === 'builtin'
+            ? '已按常见剪切/异构体惯例预填，可直接修改：'
+            : '未命中已知双条带词库（也可能是非特异杂带）。默认建议保持单标签，或下方手填拆分名称 / 将副带标为 * 杂带：'
+      const inputsHtml = detectedBands.bands
+        .map((b, idx) => {
+          const posTag = Math.round((b.t || 0.5) * 100) + '%' + (b.estKDa ? ' · ~' + b.estKDa + ' kDa' : '')
+          const ph = idx === 0 ? '上条带名（留空可不填）' : '下条带名（留空可不填）'
+          return (
+            '<div class="row" style="gap:8px;margin-top:8px;align-items:center">' +
+            '<span class="muted" style="min-width:96px;font-size:11.5px">条带 ' +
+            (idx + 1) +
+            '（' +
+            posTag +
+            '）</span>' +
+            '<input id="dual-band-inp-' +
+            idx +
+            '" type="text" class="txt" style="flex:1" value="' +
+            esc(sug.names[idx] || '') +
+            '" placeholder="' +
+            ph +
+            '">' +
+            '</div>'
+          )
+        })
+        .join('')
+      const tplBtns =
+        detectedBands.bands.length === 2 && base
+          ? '<div class="row" style="gap:5px;flex-wrap:wrap;margin-top:8px;align-items:center">' +
+            '<span class="muted" style="font-size:11px">快捷填充：</span>' +
+            '<button type="button" class="outline sm" data-dual-tpl="pro_p20">Pro / p20</button>' +
+            '<button type="button" class="outline sm" data-dual-tpl="pro_cleaved">Pro / Cleaved</button>' +
+            '<button type="button" class="outline sm" data-dual-tpl="fl_n">FL / N</button>' +
+            '<button type="button" class="outline sm" data-dual-tpl="full_cleaved">Full / Cleaved</button>' +
+            '<button type="button" class="outline sm" data-dual-tpl="i_ii">I / II</button>' +
+            '<button type="button" class="outline sm" data-dual-tpl="clear">清空</button>' +
+            '</div>'
+          : ''
+      dialog(
+        '检测到 ' + detectedBands.count + ' 条带，如何标注？',
+        '<p style="margin:0 0 6px">' +
+          hintText +
+          '</p>' +
+          inputsHtml +
+          tplBtns +
+          '<div style="display:flex;flex-direction:column;gap:5px;margin-top:10px;font-size:11.5px;color:var(--muted)">' +
+          '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="dual-band-remember" checked> 记住「' +
+          esc(base || '该蛋白') +
+          '」的拆分命名（下次自动预填）</label>' +
+          '<label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" id="dual-band-skip-future"> 「' +
+          esc(base || '该蛋白') +
+          '」以后默认单标签，不再提示双条带</label>' +
+          '</div>' +
+          '<div class="row" style="margin-top:14px;justify-content:flex-end;flex-wrap:wrap;gap:6px">' +
+          btn('commitKeepSingle', '保持单标签添加', hasPreset ? 'outline' : 'primary') +
+          btn('commitMarkNonspecific', '单标签 + 副带标 *', 'outline', '保留主蛋白名，并在较弱/次要条带旁添加 * 非特异杂带标记') +
+          btn('commitWithSplit', '按以上命名拆分添加', hasPreset ? 'primary' : 'outline') +
+          '</div>',
+      )
+      for (const tb of $$('dialog [data-dual-tpl]')) {
+        tb.onclick = () => {
+          const tpl = tb.dataset.dualTpl
+          const pairs = {
+            pro_p20: ['Pro-' + base, base + ' p20'],
+            pro_cleaved: ['Pro-' + base, 'Cleaved ' + base],
+            fl_n: [base + '-FL', base + '-N'],
+            full_cleaved: [base + ' (Full)', 'Cleaved ' + base],
+            i_ii: [base + '-I', base + '-II'],
+            clear: ['', ''],
+          }[tpl]
+          if (!pairs) return
+          pairs.forEach((txt, i) => {
+            const el = $('#dual-band-inp-' + i)
+            if (el) el.value = txt
+          })
+        }
+      }
+      return ''
+    }
   }
 
   const img = await load(f)
@@ -5043,6 +5255,9 @@ async function commit() {
       t: Math.max(0.02, Math.min(0.98, Number(b.t) || 0.5)),
     }))
     .sort((a, b) => a.t - b.t)
+  if (cleanBands.length >= 2 && label.trim()) {
+    rememberDualBandNames(label.trim(), cleanBands.map((b) => b.name))
+  }
 
   const mwList = parseTargetKDaList(targetKDaText)
   const targetKDaValue =
@@ -5183,7 +5398,7 @@ function applyCellColor(hex) {
     const cond = s.conditions[r]
     if (!cond) continue
     if (!Array.isArray(cond.colors)) cond.colors = []
-    if (cond.kind === 'dots' && prefs.dotSyncColor && rMin === rMax && cMin === cMax) {
+    if (cond.kind === 'dots' && prefs.dotSyncColor && rMin === rMax && cMin === cMax && cMin >= 0) {
       const targetVal = String(cond.cells[cMin] || '').trim()
       if (targetVal) {
         for (let c = 0; c < s.count; c++) {
@@ -5193,7 +5408,8 @@ function applyCellColor(hex) {
       }
     }
     for (let c = cMin; c <= cMax; c++) {
-      cond.colors[c] = colorVal
+      if (c < 0) cond.titleColor = colorVal
+      else cond.colors[c] = colorVal
     }
   }
   saveAutosave()
@@ -5238,9 +5454,10 @@ function table() {
   const richBar =
     '<div class="rich-bar">' +
     '<div class="row" style="gap:3px;flex-wrap:wrap">' +
-    btn('richfmt:italic', '<i>I</i>', 'fmt-btn', '斜体 *text*（如 *Nlrp3*）') +
+    btn('richfmt:italic', '<i>I</i>', 'fmt-btn', '斜体 *text*（如 *Gene*）') +
     btn('richfmt:sup', 'x²', 'fmt-btn', '上标 ^{text}（如 ^{-/-}）') +
     btn('richfmt:sub', 'x₂', 'fmt-btn', '下标 _{text}（如 H_{2}O_{2}）') +
+    btn('sym:\\\\', '↵ 换行', 'fmt-btn', '在光标处插入换行符 \\\\（窄分组分两行显示，保持同行字号统一）') +
     '<span class="divider" style="height:14px"></span>' +
     QUICK_SYMBOLS.map((sym) => btn('sym:' + sym, sym, 'fmt-btn', '插入符号 ' + sym)).join('') +
     btn('togglesympop', symbolPopoverOpen ? '收起符号 ▴' : '更多符号 ▾', 'fmt-btn') +
@@ -5304,7 +5521,17 @@ function table() {
       '" title="拖动调整表头行顺序">' +
       ic('grip', 12) +
       '</span>'
-    html += control('title:' + i, c.title, '行标题 ' + (i + 1), 'cap', 28, '行名(可留空)')
+    const titleSelCls = isCellInSel(i, -1) ? ' cell-selected' : ''
+    const titleColStyle = c.titleColor ? 'style="color:' + esc(c.titleColor) + '"' : ''
+    html += control(
+      'title:' + i,
+      c.title,
+      '行标题 ' + (i + 1),
+      'cap' + titleSelCls,
+      28,
+      '行名(可留空)',
+      'data-cell-r="' + i + '" data-cell-c="-1" ' + titleColStyle,
+    )
     html +=
       ('<div class="cond-opts">' +
         btn('condtoggle:' + i + ':merge', '合并', c.merge ? 'opt-on' : '', '合并相邻同名单元格') +
@@ -5328,11 +5555,12 @@ function table() {
         ) +
         '</div>'
       ).replace(/<button /g, '<button tabindex="-1" ')
+    const rowHasAny = c.cells.some((cv) => String(cv || '').trim())
     for (let j = 0; j < s.count; j++) {
       const selCls = isCellInSel(i, j) ? ' cell-selected' : ''
       const col = c.colors[j] || ''
       const styleAttr = col ? 'style="color:' + esc(col) + '"' : ''
-      const ph = c.kind === 'dots' ? '+/-' : c.kind.startsWith('wedge') ? '同字连三角' : ''
+      const ph = rowHasAny ? '' : c.kind === 'dots' ? '+/-' : c.kind.startsWith('wedge') ? '同字连三角' : ''
       const rawVal = c.cells[j] || ''
       const hasMarkup = /\*[^*]+\*|\^\{[^}]+\}|_\{[^}]+\}/.test(rawVal)
       const noLineCls = c.noLineCells?.[j] ? ' cell-noline' : ''
@@ -5865,7 +6093,9 @@ function compose() {
   return (
     '<main><div class="toolbar">' +
     row(
-      '<strong>' +
+      '<strong title="' +
+        esc(s.name) +
+        '">' +
         esc(s.name) +
         '</strong>' +
         tag('双击条带重裁 · 双击文字改名 · 拖动排序', 'hide-md') +
@@ -6129,7 +6359,7 @@ function review() {
     .join('')
   return (
     '<main><div class="toolbar">' +
-    row('<strong>来源核对（' + esc(s.name) + '）</strong>' + tag(reviewFullFrame ? '全画幅原图' : '聚焦膜区视图', 'blue')) +
+    row('<strong title="来源核对（' + esc(s.name) + '）">来源核对（' + esc(s.name) + '）</strong>' + tag(reviewFullFrame ? '全画幅原图' : '聚焦膜区视图', 'blue')) +
     row(
       btn('toggleReviewFull', reviewFullFrame ? '切换聚焦膜区' : '显示全画幅', 'outline') +
         btn('page2', '返回组图', 'outline'),
@@ -7108,6 +7338,15 @@ function bindLayerDragEvents() {
       inp.onblur = () => commit(true)
       return
     }
+    const thumbEl = e.target.closest('.layer[data-row-id] .thumb')
+    if (thumbEl) {
+      e.preventDefault()
+      e.stopPropagation()
+      const layerEl = thumbEl.closest('.layer[data-row-id]')
+      const rowId = layerEl?.dataset?.rowId
+      if (rowId) run('edit:' + rowId)
+      return
+    }
     const lnEl = e.target.closest('.layer[data-row-id] .ln')
     if (lnEl) {
       e.preventDefault()
@@ -7679,6 +7918,10 @@ async function pickFolderWithFSA() {
     }
     importedDirHandle = dirHandle
     exportDirHandle = dirHandle
+    panelDirHandles.set(s.id, dirHandle)
+    persistDirHandle('src', dirHandle)
+    persistDirHandle('panel:' + s.id, dirHandle)
+    persistDirHandle('export', dirHandle)
     const list = []
     const subHandles = new Map()
     const walk = async (handle, prefix, depth = 0) => {
@@ -7703,10 +7946,15 @@ async function pickFolderWithFSA() {
     if (!list.length) return '所选文件夹内未找到 TIFF 或 .gel.json 文件'
     const msg = await handleIncomingFiles(list, [], false)
     for (const p of panels) {
-      if (p.sourceFolder && subHandles.has(p.sourceFolder)) {
-        panelDirHandles.set(p.id, subHandles.get(p.sourceFolder))
-      } else if (!panelDirHandles.has(p.id)) {
-        panelDirHandles.set(p.id, dirHandle)
+      const targetH =
+        p.sourceFolder && subHandles.has(p.sourceFolder)
+          ? subHandles.get(p.sourceFolder)
+          : !panelDirHandles.has(p.id)
+            ? dirHandle
+            : null
+      if (targetH) {
+        panelDirHandles.set(p.id, targetH)
+        persistDirHandle('panel:' + p.id, targetH)
       }
     }
     return msg
@@ -7943,32 +8191,48 @@ async function estimatePanelSampleLanes(curDraft, opts = {}) {
 function openPanelManageDialog() {
   const fullFolder = getPanelFullFolderName()
   const letCh = s.letter || 'A'
+  const chipStyle = 'padding:3px 10px;font-size:11.5px;border-radius:999px;line-height:1.4'
+  const chip = (act, label, title) =>
+    '<button type="button" data-act="' +
+    esc(act) +
+    '" class="outline sm" style="' +
+    chipStyle +
+    '"' +
+    (title ? ' title="' + esc(title) + '"' : '') +
+    '>' +
+    esc(label) +
+    '</button>'
   const quickBtns =
-    '<div class="row" style="flex-wrap:wrap;gap:6px;margin:-4px 0 12px 0">' +
-    '<span class="muted" style="font-size:12px">快捷填入：</span>' +
-    btn('fillpanelname:short', '简写为 Panel ' + letCh, 'outline sm') +
+    '<div style="display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:8px">' +
+    '<span class="muted" style="font-size:11.5px">快捷命名</span>' +
+    chip('fillpanelname:short', 'Panel ' + letCh, '填入简写：Panel ' + letCh) +
     (fullFolder
-      ? btn('fillpanelname:full', '填入完整文件夹名', 'outline sm', fullFolder) +
-        btn('fillpanelname:combo', 'Panel ' + letCh + ' · 文件夹名', 'outline sm', 'Panel ' + letCh + ' · ' + fullFolder)
+      ? chip('fillpanelname:full', '源文件夹名', '填入：' + fullFolder) +
+        chip('fillpanelname:combo', 'Panel ' + letCh + ' · 源文件夹名', '填入：Panel ' + letCh + ' · ' + fullFolder)
       : '') +
     '</div>'
   dialog(
     '管理当前 Panel',
-    field(
-      'Panel 名称',
-      '<input id="edit-panel-name" type="text" class="txt" value="' + esc(s.name) + '" style="flex:1">',
-    ) +
+    '<div style="display:grid;grid-template-columns:1fr 88px;gap:12px;align-items:end">' +
+      '<label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)">Panel 名称' +
+      '<input id="edit-panel-name" type="text" class="txt" value="' +
+      esc(s.name) +
+      '" placeholder="输入 Panel 名称" style="width:100%"></label>' +
+      '<label style="display:flex;flex-direction:column;gap:5px;font-size:12px;color:var(--muted)">面板字母' +
+      '<input id="edit-panel-letter" type="text" class="txt" maxlength="4" value="' +
+      esc(letCh) +
+      '" style="width:100%;text-align:center;font-weight:600"></label>' +
+      '</div>' +
       quickBtns +
-      field(
-        '面板字母',
-        '<input id="edit-panel-letter" type="text" class="txt" maxlength="4" value="' +
-          esc(letCh) +
-          '" style="width:90px">',
-      ) +
-      '<div class="row" style="margin-top:16px;justify-content:space-between">' +
-      (panels.length > 1 ? btn('delpanelid:' + s.id, '删除此 Panel', 'outline danger-btn') : '<span></span>') +
-      row(btn('duppanel', '复制为新 Panel', 'outline') + btn('savepanelmeta', '保存', 'primary')) +
-      '</div>',
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:18px;padding-top:12px;border-top:1px solid var(--line)">' +
+      '<div class="row" style="gap:6px">' +
+      (panels.length > 1 ? btn('delpanelid:' + s.id, '删除', 'outline danger-btn') : '') +
+      btn('duppanel', '复制为新 Panel', 'outline') +
+      '</div>' +
+      '<div class="row" style="gap:6px">' +
+      btn('close', '取消', 'outline') +
+      btn('savepanelmeta', '保存', 'primary') +
+      '</div></div>',
   )
 }
 
@@ -8662,9 +8926,18 @@ function exportsDialog() {
     '<span class="muted" style="margin-left:auto">目录：<b>' +
     destPathStr +
     '</b></span>' +
-    (fsaSupported && srcDirHandle && exportDirHandle !== srcDirHandle
-      ? btn('usesrcdir', '用原图目录', 'outline sm', '直接保存到原图所在文件夹：' + srcDirHandle.name)
-      : '') +
+    (fsaSupported && srcDirHandle && exportDirHandle === srcDirHandle
+      ? '<span class="pf-ok" style="font-size:11px">✓ 原图目录</span>'
+      : fsaSupported && srcDirHandle
+        ? btn('usesrcdir', '一键用原图目录', 'outline sm', '直接保存到原图所在文件夹：' + srcDirHandle.name)
+        : fsaSupported && s.sourceFolder
+          ? btn(
+              'usesrcdir',
+              '绑定原图目录',
+              'outline sm',
+              '定位并绑定原图文件夹「' + s.sourceFolder + '」一次，之后即可一键直达',
+            )
+          : '') +
     (fsaSupported
       ? btn(
           'pickexportdir',
@@ -8978,10 +9251,11 @@ function run(action) {
     const letCh = ((letInp && letInp.value.trim()) || s.letter || 'A').slice(0, 4)
     const fullFolder = getPanelFullFolderName()
     if (inp) {
-      if (arg === 'short') inp.value = 'Panel ' + letCh
-      else if (arg === 'full' && fullFolder) inp.value = fullFolder
-      else if (arg === 'combo' && fullFolder) inp.value = 'Panel ' + letCh + ' · ' + fullFolder
+      if (v === 'short') inp.value = 'Panel ' + letCh
+      else if (v === 'full' && fullFolder) inp.value = fullFolder
+      else if (v === 'combo' && fullFolder) inp.value = 'Panel ' + letCh + ' · ' + fullFolder
       inp.focus()
+      inp.setSelectionRange(inp.value.length, inp.value.length)
     }
     return
   }
@@ -8996,21 +9270,47 @@ function run(action) {
   }
 
   if (a === 'commitKeepSingle' && draft) {
+    if ($('#dual-band-skip-future')?.checked) rememberDualBandSkip(draft.label)
+    $('dialog').close()
+    draft.skipSplitPrompt = true
+    return task(commit)
+  }
+  if (a === 'commitMarkNonspecific' && draft) {
+    if ($('#dual-band-skip-future')?.checked) rememberDualBandSkip(draft.label)
+    const detList = draft.detectedBands?.bands || []
+    if (detList.length >= 2) {
+      // Mark the weaker (or lower) secondary band with a publication-standard "*" note
+      const sortedByScore = [...detList].sort((x, y) => (Number(x.score) || 0) - (Number(y.score) || 0))
+      const nsBand = sortedByScore[0] || detList[detList.length - 1]
+      if (!Array.isArray(draft.notes)) draft.notes = []
+      draft.notes.push({ text: '*', t: nsBand.t, side: 'right', color: '#000000' })
+    }
     $('dialog').close()
     draft.skipSplitPrompt = true
     return task(commit)
   }
   if (a === 'commitWithSplit' && draft) {
+    const detList = draft.detectedBands?.bands || []
+    const entered = detList.map((_, idx) => String($('#dual-band-inp-' + idx)?.value ?? '').trim())
+    if (detList.length && !entered.some(Boolean)) {
+      toast('请先填写至少一条子条带名称，或点击「保持单标签添加」')
+      return
+    }
+    const shouldRemember = Boolean($('#dual-band-remember')?.checked)
     $('dialog').close()
-    if (draft.detectedBands?.bands?.length) {
-      const names = suggestSubBandNames(draft.label, draft.detectedBands.bands)
-      draft.bands = draft.detectedBands.bands.map((b, idx) => ({
-        id: 'b-' + idx + '-' + Date.now(),
-        name: names[idx],
-        kda: b.estKDa || null,
-        marker: 'tick',
-        t: b.t,
-      }))
+    if (detList.length) {
+      draft.bands = detList
+        .map((b, idx) => ({
+          id: 'b-' + idx + '-' + Date.now(),
+          name: entered[idx] || '',
+          kda: b.estKDa || null,
+          marker: 'tick',
+          t: b.t,
+        }))
+        .filter((b) => b.name)
+      if (shouldRemember && draft.bands.length >= 2) {
+        rememberDualBandNames(draft.label, draft.bands.map((b) => b.name))
+      }
       const kdas = draft.bands.map((b) => b.kda).filter(Boolean)
       if (kdas.length) draft.targetKDaText = kdas.join(', ')
     }
@@ -9230,6 +9530,7 @@ function run(action) {
     saveState()
     if (cIdx < 0) {
       cond.title = val
+      cond.titleColor = col === '#000000' ? '' : col
     } else {
       const oldVal = cond.cells[cIdx] || ''
       if (!Array.isArray(cond.colors)) cond.colors = []
@@ -9354,14 +9655,33 @@ function run(action) {
   }
   if (a === 'usesrcdir') {
     const srcHandle = panelDirHandles.get(s.id) || importedDirHandle
-    if (!srcHandle) return toast('未检测到原图目录句柄，请点击「选目录」')
     return task(async () => {
       try {
-        const perm = typeof srcHandle.requestPermission === 'function'
-          ? await srcHandle.requestPermission({ mode: 'readwrite' })
-          : 'granted'
-        if (perm !== 'granted') return toast('未授予原图目录写入权限')
-        exportDirHandle = srcHandle
+        let targetHandle = srcHandle
+        if (!targetHandle) {
+          if (typeof window.showDirectoryPicker !== 'function') {
+            return toast('当前浏览器不支持直接选择文件夹，建议使用 Chrome / Edge')
+          }
+          if (s.sourceFolder) toast('请选择原图文件夹「' + s.sourceFolder + '」绑定一次，之后即可一键直达')
+          const startIn = exportDirHandle || 'documents'
+          try {
+            targetHandle = await window.showDirectoryPicker({ id: 'gelfig-export', mode: 'readwrite', startIn })
+          } catch (innerErr) {
+            if (innerErr?.name === 'AbortError') throw innerErr
+            targetHandle = await window.showDirectoryPicker({ id: 'gelfig-export', mode: 'readwrite' })
+          }
+          importedDirHandle = targetHandle
+          persistDirHandle('src', targetHandle)
+        } else {
+          const perm = typeof targetHandle.requestPermission === 'function'
+            ? await targetHandle.requestPermission({ mode: 'readwrite' })
+            : 'granted'
+          if (perm !== 'granted') return toast('未授予原图目录写入权限')
+        }
+        exportDirHandle = targetHandle
+        panelDirHandles.set(s.id, targetHandle)
+        persistDirHandle('panel:' + s.id, targetHandle)
+        persistDirHandle('export', exportDirHandle)
         exportsDialog()
         toast('已直接绑定原图目录：' + exportDirHandle.name)
       } catch (err) {
@@ -9382,6 +9702,7 @@ function run(action) {
           if (innerErr?.name === 'AbortError') throw innerErr
           exportDirHandle = await window.showDirectoryPicker({ id: 'gelfig-export', mode: 'readwrite' })
         }
+        persistDirHandle('export', exportDirHandle)
         exportsDialog()
         toast('已绑定保存目录：' + exportDirHandle.name)
       } catch (err) {
@@ -9649,7 +9970,12 @@ function run(action) {
     const r = s.rows[rowIdx]
     if (bandIdx >= 0 && r.bands?.[bandIdx]) {
       r.bands[bandIdx].name = val
-      if (kdaRaw !== '') r.bands[bandIdx].kda = parseTargetKDa(kdaRaw)
+      if (kdaRaw !== '') {
+        r.bands[bandIdx].kda = parseTargetKDa(kdaRaw)
+        const kdas = r.bands.map((b) => parseTargetKDa(b.kda)).filter((n) => n !== null)
+        r.targetKDa = kdas.length > 1 ? kdas.join(', ') : kdas.length === 1 ? kdas[0] : null
+        if (s.sortMode === 'auto_kda_desc') s.rows = sortRowsByGroupKDa(s.rows)
+      }
     } else {
       r.label = val
       if (boldEl) r.labelBold = boldEl.checked
@@ -9657,6 +9983,11 @@ function run(action) {
       if (colEl) r.labelColor = colEl.value && colEl.value !== '#000000' ? colEl.value : ''
       const mwList = parseTargetKDaList(kdaRaw)
       r.targetKDa = mwList.length > 1 ? mwList.join(', ') : mwList.length === 1 ? mwList[0] : null
+      if (Array.isArray(r.bands) && r.bands.length) {
+        r.bands.forEach((b, bi) => {
+          b.kda = mwList[bi] ?? null
+        })
+      }
       if (s.sortMode === 'auto_kda_desc') s.rows = sortRowsByGroupKDa(s.rows)
     }
     saveAutosave()
@@ -9670,13 +10001,19 @@ function run(action) {
     const pi = pendingImport
     pendingImport = null
     $('dialog').close()
-    return task(() => ingest(pi.list, pi.skipped, true, customName, pi.nextLet))
+    return task(() => ingest(pi.list, pi.skipped, true, customName, pi.nextLet, pi.isFileProto, false, null, 'panel'))
   }
   if (a === 'importAppend' && pendingImport) {
     const pi = pendingImport
     pendingImport = null
     $('dialog').close()
-    return task(() => ingest(pi.list, pi.skipped, false))
+    return task(() => ingest(pi.list, pi.skipped, false, '', '', pi.isFileProto, false, null, 'skip'))
+  }
+  if (a === 'importReplaceProject' && pendingImport) {
+    const pi = pendingImport
+    pendingImport = null
+    $('dialog').close()
+    return task(() => ingest(pi.list, pi.skipped, false, '', '', pi.isFileProto, false, null, 'replace'))
   }
 
   // Panel management
@@ -10235,8 +10572,12 @@ function run(action) {
     }
     const rMin = Math.min(cellSel.r1, cellSel.r2)
     const rMax = Math.max(cellSel.r1, cellSel.r2)
-    const cMin = Math.min(cellSel.c1, cellSel.c2)
+    const cMin = Math.max(0, Math.min(cellSel.c1, cellSel.c2))
     const cMax = Math.max(cellSel.c1, cellSel.c2)
+    if (cMax < 0) {
+      toast('行名列无底部横线，请选中泳道单元格')
+      return
+    }
     saveState()
     let allNoLine = true
     for (let rr = rMin; rr <= rMax; rr++) {
@@ -10900,7 +11241,7 @@ function run(action) {
     return handleBcaAction(a, v)
   } else if (a === 'commit') return task(commit)
   else if (a === 'tool') {
-    setDraftTool(v)
+    setDraftTool(draft && v !== 'crop' && draft.tool === v ? 'crop' : v)
     return
   } else if (a === 'alignheight') {
     if (!draft || !draft.box || !s.rows.length) return
@@ -11841,8 +12182,10 @@ document.oninput = (e) => {
       if (el.dataset.bandName !== undefined) bd.name = v
       else if (el.dataset.bandKda !== undefined) {
         bd.kda = parseTargetKDa(v)
-        const kdas = draft.bands.map((b) => b.kda).filter(Boolean)
-        if (kdas.length) draft.targetKDaText = kdas.join(', ')
+        const kdas = draft.bands.map((b) => parseTargetKDa(b.kda)).filter((n) => n !== null)
+        draft.targetKDaText = kdas.join(', ')
+        const dtInp = document.querySelector('input[data-key="dtarget"]')
+        if (dtInp && dtInp !== el) dtInp.value = draft.targetKDaText
       } else if (el.dataset.bandT !== undefined) {
         const pct = Number(v)
         if (Number.isFinite(pct)) bd.t = Math.max(0.02, Math.min(0.98, pct / 100))
@@ -11879,6 +12222,10 @@ document.oninput = (e) => {
       else if (el.dataset.rbandKda !== undefined) {
         const parsedKda = parseTargetKDa(v)
         bd.kda = parsedKda
+        const kdas = r.bands.map((b) => parseTargetKDa(b.kda)).filter((n) => n !== null)
+        r.targetKDa = kdas.length > 1 ? kdas.join(', ') : kdas.length === 1 ? kdas[0] : null
+        const tkInp = document.querySelector('input[data-key="targetKDa"]')
+        if (tkInp && tkInp !== el) tkInp.value = kdas.join(', ')
         // Auto-snap vertical position t to matching real Marker kDa via log-linear interpolation
         const numKda = Number(parsedKda)
         if (Number.isFinite(numKda) && numKda > 0) {
@@ -12129,6 +12476,14 @@ document.oninput = (e) => {
     }
     if (key === 'dtarget') {
       draft.targetKDaText = v
+      const mwList = parseTargetKDaList(v)
+      if (Array.isArray(draft.bands) && draft.bands.length) {
+        draft.bands.forEach((b, bi) => {
+          b.kda = mwList[bi] ?? null
+          const bInp = document.querySelector('input[data-band-kda="' + bi + '"]')
+          if (bInp && bInp !== el) bInp.value = b.kda ?? ''
+        })
+      }
       return
     }
     if (key === 'dantibody') {
@@ -12136,6 +12491,12 @@ document.oninput = (e) => {
       const ab = antibodies.find((a) => a.id === v)
       if (ab?.mw) {
         draft.targetKDaText = ab.mw
+        const mwList = parseTargetKDaList(ab.mw)
+        if (Array.isArray(draft.bands) && draft.bands.length) {
+          draft.bands.forEach((b, bi) => {
+            b.kda = mwList[bi] ?? null
+          })
+        }
         toast('已自动填入理论分子量 ' + ab.mw + ' kDa')
       }
       refreshAsideOnly()
@@ -12221,7 +12582,8 @@ document.oninput = (e) => {
   }
   if (k === 'title') s.conditions[i].title = v
   else if (k === 'cell') {
-    s.conditions[i].cells[j] = v
+    const condRow = s.conditions[i]
+    condRow.cells[j] = v
     const richEl = el.parentElement?.querySelector('.cell-rich')
     if (richEl) {
       const hasM = /\*[^*]+\*|\^\{[^}]+\}|_\{[^}]+\}/.test(v || '')
@@ -12229,18 +12591,37 @@ document.oninput = (e) => {
       richEl.classList.toggle('is-plain', !hasM)
       richEl.innerHTML = hasM ? richTextToHtml(v) : ''
     }
+    if (condRow.kind === 'dots' || String(condRow.kind || '').startsWith('wedge')) {
+      const hasAny = condRow.cells.some((cv) => String(cv || '').trim())
+      const nextPh = hasAny ? '' : condRow.kind === 'dots' ? '+/-' : '同字连三角'
+      for (const sib of $$('input[data-cell-r="' + i + '"]')) {
+        if (sib.placeholder !== nextPh) sib.placeholder = nextPh
+      }
+    }
   } else if (k === 'rantibody') {
     s.rows[curIdx].antibodyId = v
     const ab = antibodies.find((a) => a.id === v)
     if (ab?.mw) {
       const mwList = parseTargetKDaList(ab.mw)
       s.rows[curIdx].targetKDa = mwList.length > 1 ? mwList.join(', ') : mwList[0] ?? null
+      if (Array.isArray(s.rows[curIdx].bands) && s.rows[curIdx].bands.length) {
+        s.rows[curIdx].bands.forEach((b, bi) => {
+          b.kda = mwList[bi] ?? null
+        })
+      }
       toast('已自动填入理论分子量 ' + ab.mw + ' kDa')
     }
   } else if (k === 'targetKDa') {
     const mwList = parseTargetKDaList(v)
     s.rows[curIdx].targetKDa =
       mwList.length > 1 ? mwList.join(', ') : mwList.length === 1 ? mwList[0] : null
+    if (Array.isArray(s.rows[curIdx].bands) && s.rows[curIdx].bands.length) {
+      s.rows[curIdx].bands.forEach((b, bi) => {
+        b.kda = mwList[bi] ?? null
+        const rbInp = document.querySelector('input[data-rband-kda="' + bi + '"]')
+        if (rbInp && rbInp !== el) rbInp.value = b.kda ?? ''
+      })
+    }
     if (s.sortMode === 'auto_kda_desc') {
       s.rows = sortRowsByGroupKDa(s.rows)
       $('aside:first-child').outerHTML = sidebar()
@@ -12308,8 +12689,9 @@ document.addEventListener('copy', (e) => {
   if (!activeEl?.dataset?.key?.startsWith('cell:')) return
   const rMin = Math.min(cellSel.r1, cellSel.r2)
   const rMax = Math.max(cellSel.r1, cellSel.r2)
-  const cMin = Math.min(cellSel.c1, cellSel.c2)
+  const cMin = Math.max(0, Math.min(cellSel.c1, cellSel.c2))
   const cMax = Math.max(cellSel.c1, cellSel.c2)
+  if (cMax < 0) return
   if (rMin === rMax && cMin === cMax && activeEl.selectionStart !== activeEl.selectionEnd) return
   e.preventDefault()
   const lines = []
@@ -12334,7 +12716,7 @@ document.onpaste = (e) => {
   e.preventDefault()
   const [, a, b] = key.split(':').map(Number)
   const startR = cellSel ? Math.min(cellSel.r1, cellSel.r2) : a
-  const startC = cellSel ? Math.min(cellSel.c1, cellSel.c2) : b
+  const startC = cellSel ? Math.max(0, Math.min(cellSel.c1, cellSel.c2)) : b
   const rows = txt
     .replace(/\r?\n$/, '')
     .split(/\r?\n/)
@@ -12343,7 +12725,7 @@ document.onpaste = (e) => {
     const val = rows[0][0].slice(0, 36)
     const rMin = Math.min(cellSel.r1, cellSel.r2)
     const rMax = Math.max(cellSel.r1, cellSel.r2)
-    const cMin = Math.min(cellSel.c1, cellSel.c2)
+    const cMin = Math.max(0, Math.min(cellSel.c1, cellSel.c2))
     const cMax = Math.max(cellSel.c1, cellSel.c2)
     saveState()
     for (let r = rMin; r <= rMax; r++) {
@@ -13257,9 +13639,9 @@ function openSyntaxPopover() {
   pop.innerHTML =
     '<b>富文本语法与全局快捷键</b>' +
     '<ul>' +
-    '<li><code>*斜体*</code>（如 <code>*Nlrp3*</code>）、<code>^{上标}</code>（如 <code>^{-/-}</code>）、<code>_{下标}</code>（如 <code>H_{2}O_{2}</code>），失焦自动预览渲染</li>' +
+    '<li><code>*斜体*</code>、<code>^{上标}</code>（如 <code>^{-/-}</code>）、<code>_{下标}</code>（如 <code>H_{2}O_{2}</code>）、<code>\\\\</code> 换行（窄分组分两行保持同行字号一致）</li>' +
     '<li>支持 Excel 多格复制/粘贴、Shift+点击连选、拖拽表头右侧边调列宽</li>' +
-    '<li>行样式支持 <code>0°/45°/90°</code>、<code>●○</code> 圆点（填 <code>+</code>/<code>-</code>）与剂量三角 <code>◢/◣</code></li>' +
+    '<li>行样式支持 <code>0°/45°/90°</code>、<code>●○</code> 圆点（填 <code>+</code>/<code>-</code>）与剂量三角 <code>◢/◣</code>，水平行自动统一字号</li>' +
     '<li>画布内任意元素（细胞系、蛋白名、分组、表头条件、kDa、条带）均可<b>双击</b>直接编辑</li>' +
     '<li>全局快捷键：<code>⌘/Ctrl+Z</code> 撤销 · <code>⌘/Ctrl+Shift+Z / Y</code> 重做 · <code>⌘/Ctrl+S</code> 保存工程 · <code>⌘/Ctrl+E</code> 导出 · <code>Esc</code> 关闭弹层</li>' +
     '</ul>'

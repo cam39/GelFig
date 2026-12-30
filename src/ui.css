@@ -240,11 +240,34 @@ aside:last-child {
   padding: 0 17px;
   border-bottom: 1px solid var(--line);
   background: var(--p);
+  overflow: hidden;
+}
+.toolbar > .row:first-child {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+.toolbar > .row:last-child {
+  flex-shrink: 0;
+}
+.toolbar > .row > .line,
+.toolbar > .row > button,
+.toolbar > .row > .tool-seg {
+  flex-shrink: 0;
 }
 .bar strong,
 .toolbar strong {
   font-size: 14px;
   font-weight: 650;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  display: block;
+}
+.toolbar strong {
+  max-width: 280px;
+  flex: 0 1 auto;
 }
 .tag {
   font-size: 11px;
@@ -253,6 +276,13 @@ aside:last-child {
   color: var(--g);
   padding: 2px 7px;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+@media (max-width: 1320px) {
+  .toolbar .hide-md {
+    display: none;
+  }
 }
 .blue {
   color: var(--b);
@@ -279,11 +309,37 @@ small {
   border: 1px solid color-mix(in srgb, var(--b) 10%, var(--line));
 }
 .doc b {
-  font-size: 13px;
+  font-size: 12.5px;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.doc small {
   display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
 }
 .doc .fileicon {
   color: var(--b);
+  flex-shrink: 0;
+}
+.doc .link {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.card .path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
 }
 .section {
   padding: 15px 18px 17px;
@@ -2085,7 +2141,7 @@ dialog.wide-dlg {
 .panel-tab-wrap {
   display: inline-flex;
   align-items: center;
-  max-width: 100%;
+  max-width: calc(100% - 38px);
   min-width: 0;
   border-radius: 7px;
   border: 1px solid var(--line);
@@ -3834,7 +3890,9 @@ svg[data-photo].panning:active {
   border: 1px solid var(--line);
   font-size: 11.5px;
   color: var(--ink);
-  min-height: 30px;
+  height: 46px;
+  box-sizing: border-box;
+  overflow: hidden;
   display: flex;
   align-items: center;
   line-height: 1.4;
@@ -3922,12 +3980,12 @@ svg[data-photo].panning:active {
   color: var(--ink);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s, background 0.15s, transform 0.1s;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 .exp-tile:hover {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 6%, var(--p));
-  transform: translateY(-1px);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
 }
 .exp-tile b {
   font-size: 12.5px;

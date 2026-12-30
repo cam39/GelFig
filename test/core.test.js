@@ -15,6 +15,7 @@ import {
   parseTargetKDaList,
   primaryTargetKDa,
   formatTargetKDaList,
+  resolveDualBandSuggestion,
   parseRichText,
   richTextPlain,
   moveGroupBlock,
@@ -69,6 +70,7 @@ import {
   panelPsd,
   encodeTiffGray8,
   labReportPdf,
+  wrapTextLines,
   methodsAntibodyText,
   methodsSummaryText,
   computeMembraneViewBox,
@@ -2051,6 +2053,140 @@ test('smart filename parsing strips pre-exposure remark tags (cut/new), normaliz
   assert.equal(u1.exposure, '5 s')
   assert.equal(u1.noteTag, 'TanonECL')
   assert.equal(u1.family, u2.family, 'arbitrary unknown post-exposure ECL brand must still group into one protein card')
+})
+
+test('90-degree vertical condition headers align flush with row title baseline and center horizontally over lane values', () => {
+  const dummyCache = new Map([['r1', 'data:image/png;base64,iVBORw0KGgo=']])
+  const sc = scene(
+    {
+      name: 'Panel A',
+      count: 3,
+      font: 'Arial',
+      size: 7,
+      width: 48,
+      gap: 0.6,
+      groupgap: 1.5,
+      border: true,
+      frame: 0.35,
+      kda: false,
+      side: '右侧',
+      rows: [{ id: 'r1', label: 'ProteinA', group: '', box: { x: 0, y: 0, w: 300, h: 60 } }],
+      conditions: [
+        { title: 'Condition', titleColor: '#D55E00', cells: ['SampleA', 'SampleB', 'SampleC'], angle: 90, kind: 'text', merge: false, line: 'none' },
+        { title: 'Value (%)', cells: ['14', '69', '70'], angle: 0, kind: 'text', merge: false, line: 'none' },
+      ],
+    },
+    dummyCache,
+  )
+  const titleOp = sc.ops.find((o) => o.type === 'text' && o.str === 'Condition')
+  const vertOp = sc.ops.find((o) => o.type === 'text' && o.str === 'SampleA')
+  const numOp = sc.ops.find((o) => o.type === 'text' && o.str === '14')
+  assert.ok(titleOp && vertOp && numOp)
+  assert.equal(titleOp.color, '#D55E00', 'row title must propagate titleColor into scene op')
+  assert.ok(
+    Math.abs(vertOp.y - (titleOp.y + titleOp.size * 0.28)) < 1e-6,
+    '90° header bottom must sit flush with alphabetic baseline (not descender) in Canvas',
+  )
+  assert.ok(Math.abs(vertOp.x - numOp.x) < 1e-6, '90° header x must match lane center of numeric row below')
+  const svgStr = svg(sc)
+  const expectedTx = vertOp.x + vertOp.size * 0.36
+  const expectedTy = vertOp.y + vertOp.size * 0.06
+  assert.ok(
+    svgStr.includes(`x="${expectedTx}" y="${expectedTy}"`) &&
+      svgStr.includes(`rotate(-90 ${expectedTx} ${expectedTy})`),
+    'SVG -90° text must center horizontally over lane and align flush with row title alphabetic baseline',
+  )
+  assert.ok(svgStr.includes('fill="#D55E00">Condition</text>'), 'SVG row title must render titleColor')
+})
+
+test('explicit row targetKDa takes priority over stale auto-generated sub-band kda values', () => {
+  const row = {
+    label: 'Target',
+    targetKDa: '53, 31',
+    bands: [
+      { id: 'b1', name: 'Target-FL', kda: 56, t: 0.23 },
+      { id: 'b2', name: 'Target-N', kda: 29, t: 0.85 },
+    ],
+  }
+  assert.equal(formatTargetKDaList(row), '53, 31')
+  assert.equal(primaryTargetKDa(row), 53)
+  assert.equal(formatTargetKDaList({ label: 'Fallback', targetKDa: null, bands: row.bands }), '56, 29')
+  assert.equal(primaryTargetKDa({ label: 'Fallback', targetKDa: null, bands: row.bands }), 56)
+})
+
+test('resolveDualBandSuggestion leaves unknown proteins blank, uses curated presets, and respects user memory', () => {
+  const unknown = resolveDualBandSuggestion('BRCC3', 2, {})
+  assert.deepEqual(unknown, { names: ['', ''], source: 'none', skipPrompt: false })
+
+  const casp = resolveDualBandSuggestion('Caspase-1', 2, {})
+  assert.deepEqual(casp, { names: ['Pro-Caspase-1', 'Caspase-1 p20'], source: 'builtin', skipPrompt: false })
+
+  const custom = resolveDualBandSuggestion('Caspase-1', 2, { 'caspase-1': ['Casp-1 p45', 'Casp-1 p20'] })
+  assert.deepEqual(custom, { names: ['Casp-1 p45', 'Casp-1 p20'], source: 'user', skipPrompt: false })
+
+  const skipped = resolveDualBandSuggestion('BRCC3', 2, { brcc3: { skip: true } })
+  assert.deepEqual(skipped, { names: [], source: 'user', skipPrompt: true })
+})
+
+test('condition headers · row-uniform font scaling and multi-line \\\\ breaks', () => {
+  const s = {
+    count: 15,
+    width: 60,
+    font: 7,
+    rows: [],
+    conditions: [
+    {
+      title: '',
+      kind: 'text',
+      merge: true,
+      line: 'rule',
+      angle: 0,
+      cells: [
+        'CellLine WT', 'CellLine WT', 'CellLine WT',
+        'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO',
+        'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO', 'CellLine KO',
+      ],
+      colors: Array(15).fill('#000000'),
+    },
+  ],
+  }
+  const sc1 = scene(s)
+  const row0Ops = sc1.ops.filter((op) => op.type === 'text' && op.condRow === 0 && op.condCol >= 0)
+  assert.equal(row0Ops.length, 2)
+  assert.ok(row0Ops[0].size < s.font, 'narrow 3-lane span should scale down')
+  assert.equal(row0Ops[0].size, row0Ops[1].size, 'sibling wide span on same row must match scaled font size')
+
+  // Now wrap the narrow cell into 2 lines with \\
+  s.conditions[0].cells[0] = 'CellLine\\\\WT'
+  s.conditions[0].cells[1] = 'CellLine\\\\WT'
+  s.conditions[0].cells[2] = 'CellLine\\\\WT'
+  const sc2 = scene(s)
+  const wrappedOps = sc2.ops.filter((op) => op.type === 'text' && op.condRow === 0 && op.condCol >= 0)
+  assert.equal(wrappedOps.length, 3, '2 lines for left span + 1 line for right span')
+  assert.equal(wrappedOps[0].str, 'CellLine')
+  assert.equal(wrappedOps[1].str, 'WT')
+  assert.equal(wrappedOps[2].str, 'CellLine KO')
+  assert.equal(wrappedOps[0].size, s.font, 'wrapped narrow cell fits at full row font size')
+  assert.equal(wrappedOps[2].size, s.font, 'sibling wide cell also stays at full row font size')
+  assert.ok(wrappedOps[0].y < wrappedOps[1].y, 'first line sits above second line')
+  assert.equal(wrappedOps[1].y, wrappedOps[2].y, 'bottom line aligns flush with single-line sibling')
+})
+
+test('labReportPdf · wrapTextLines wraps long CJK/mixed paragraphs cleanly without squashing', () => {
+  const measure = (s) => {
+    let w = 0
+    for (const ch of String(s || '')) w += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 9.5 : 5.5
+    return w
+  }
+  const longNote =
+    '细胞经过慢病毒感染一轮后立即换液，加 blasticidin 药筛，随后六孔板重包慢病毒，取 48h 和 72h 上清 1.5ml，spinfection 2 次 (1250g 30°C 60min)，过夜再换病毒液。24孔板，3E+05/孔'
+  const lines = wrapTextLines(longNote, 540, measure, 450)
+  assert.ok(lines.length >= 2, 'long paragraph must wrap into multiple lines')
+  assert.ok(measure(lines[0]) <= 450, 'first line fits within firstLineMaxW')
+  for (let idx = 1; idx < lines.length; idx++) {
+    assert.ok(measure(lines[idx]) <= 540, 'continuation lines fit within maxW')
+  }
+  assert.equal(lines.join('').replace(/\s+/g, ''), longNote.replace(/\s+/g, ''), 'no characters lost')
 })
 
 if (process.env.GF_TEST_DATA)
