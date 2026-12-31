@@ -1353,6 +1353,9 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
     const suggestedName = folderName || 'Panel ' + nextLet
     const sortedProj = [...projects].sort((a, b) => (b.file.lastModified || 0) - (a.file.lastModified || 0))
     const latestProjName = sortedProj[0]?.file?.name || ''
+    const isSameSourceFolder = Boolean(folderName && s.sourceFolder && folderName === s.sourceFolder)
+    const existingNames = new Set(panelFiles().map((f) => f.file.name))
+    const newTiffCount = inputs.filter(({ file: f }) => !existingNames.has(f.name)).length
     pendingImport = { list, skipped, suggestedName, nextLet, folderName, isFileProto, hasProjects: projects.length > 0 }
     const incomingDesc = [
       inputs.length ? '<b>' + inputs.length + ' 张 TIFF</b>' : '',
@@ -1360,9 +1363,17 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
     ]
       .filter(Boolean)
       .join(' 与 ')
+    const sameFolderHint = isSameSourceFolder
+      ? '<p style="margin:0 0 10px;padding:8px 10px;border-radius:8px;background:var(--weak);color:var(--b);font-size:12px;line-height:1.5">检测到与当前 Panel <b>同源的文件夹</b>' +
+        (newTiffCount > 0
+          ? '，发现约 <b>' + newTiffCount + ' 张新曝光原图</b>。选择「增量同步」将自动跳过旧图、保留已有作图，并将新图标记为「未作图」。'
+          : '（所有文件名均已存在，选择「增量同步」将按内容核对并保留已有作图）。') +
+        '</p>'
+      : ''
     dialog(
-      inputs.length ? '导入新的 WB 原图？' : '导入工程文件？',
-      '<p>当前工作区已有 <b>' +
+      isSameSourceFolder ? '同步源文件夹的新增原图？' : inputs.length ? '导入新的 WB 原图？' : '导入工程文件？',
+      sameFolderHint +
+        '<p>当前工作区已有 <b>' +
         panels.length +
         ' 个 Panel</b>（当前：<b>' +
         esc(s.name) +
@@ -1373,7 +1384,7 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
         ' 行图层）。新拖入的 ' +
         incomingDesc +
         ' 应如何处理？</p>' +
-        (projects.length
+        (projects.length && !isSameSourceFolder
           ? '<p class="muted" style="margin:-4px 0 10px;font-size:12px">提示：选择「新建 Panel 导入」会将该工程恢复到新 Panel 中，<b>不会覆盖</b>现有的 ' +
             esc(s.name) +
             '。</p>'
@@ -1395,8 +1406,11 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
         (projects.length
           ? btn('importReplaceProject', '替换整个工程', 'outline', '关闭现有 Panel 并按此 .gel.json 重新加载')
           : '') +
-        (inputs.length ? btn('importAppend', '追加到当前 Panel', 'outline') : '') +
-        btn('importNewPanel', '新建 Panel 导入（推荐）', 'primary') +
+        (isSameSourceFolder && inputs.length
+          ? btn('importNewPanel', '新建 Panel 导入', 'outline') +
+            btn('importAppend', '增量同步到当前 Panel（推荐）', 'primary')
+          : (inputs.length ? btn('importAppend', '追加到当前 Panel', 'outline') : '') +
+            btn('importNewPanel', '新建 Panel 导入（推荐）', 'primary')) +
         '</div>',
     )
     return ''
@@ -1479,7 +1493,7 @@ async function ingest(
       const buf = await file.arrayBuffer(),
         hash = await digest(buf),
         id = JSON.stringify([path, file.name, hash])
-      let existing = files.find((f) => f.id === id)
+      let existing = files.find((f) => f.id === id) || files.find((f) => f.hash === hash && f.file.name === file.name)
       if (!existing) {
         const img = decode(buf),
           { w, h } = img,
@@ -1492,8 +1506,8 @@ async function ingest(
         existing = { file, id, path, hash, w, h, ...info, thumb }
         files.push(existing)
       }
-      if (!s.fileIds.includes(id)) {
-        s.fileIds.push(id)
+      if (!s.fileIds.includes(existing.id)) {
+        s.fileIds.push(existing.id)
         addedToPanel++
       }
     } catch (e) {
@@ -1512,6 +1526,7 @@ async function ingest(
     (a.path + a.file.name).localeCompare(b.path + b.file.name, undefined, { numeric: true }),
   )
   if (silent) return ''
+  if (addedToPanel > 0 && projectMode === 'skip') libFilterExplicit = false
   mode = 0
   draft = null
   render()
@@ -7839,6 +7854,33 @@ async function restore(data) {
     })
   }
 
+  // Merge any newly exposed TIFFs from the same imported folder(s) into matching restored Panel(s)
+  const assignedIds = new Set(migratedPanels.flatMap((mp) => mp.fileIds || []))
+  let newlyMergedRaw = 0
+  let newlyMergedTotal = 0
+  for (const uf of files) {
+    if (assignedIds.has(uf.id)) continue
+    let target = null
+    if (migratedPanels.length === 1) {
+      target = migratedPanels[0]
+    } else {
+      const segs = (uf.path || '').split('/').filter(Boolean)
+      target =
+        migratedPanels.find((mp) => mp.sourceFolder && segs.includes(mp.sourceFolder)) ||
+        migratedPanels.find((mp) => mp.name && segs.includes(mp.name)) ||
+        null
+    }
+    if (target) {
+      if (!Array.isArray(target.fileIds)) target.fileIds = []
+      if (!target.fileIds.includes(uf.id)) {
+        target.fileIds.push(uf.id)
+        assignedIds.add(uf.id)
+        newlyMergedTotal++
+        if (!uf.merge) newlyMergedRaw++
+      }
+    }
+  }
+
   saveState()
   restoredCache.forEach(([id, img]) => cache.set(id, img))
   if ((fmt === 'GelFig/3' || fmt === 'GelFig/4') && Array.isArray(data.antibodies)) {
@@ -7855,14 +7897,23 @@ async function restore(data) {
       : panels[0].id
   syncActivePanel()
   selId = s.rows[0]?.id || null
-  mode = s.rows.length ? 2 : 0
+  if (newlyMergedRaw > 0) libFilterExplicit = false
+  mode = newlyMergedRaw > 0 ? 0 : s.rows.length ? 2 : 0
   draft = null
   quantResults.clear()
   saveAutosave()
   render()
-  return fmt === 'GelFig/1'
-    ? '已从 GelFig/1 迁移恢复工程（旧手动 Marker 已标记待复核）'
-    : '已核对文件内容并恢复工程（共 ' + panels.length + ' 个 Panel）'
+  const newNote =
+    newlyMergedRaw > 0
+      ? '，并自动并入 ' + newlyMergedRaw + ' 张新曝光发光图（已标记为未作图）'
+      : newlyMergedTotal > 0
+        ? '，并自动并入 ' + newlyMergedTotal + ' 张新增原图'
+        : ''
+  return (
+    (fmt === 'GelFig/1'
+      ? '已从 GelFig/1 迁移恢复工程（旧手动 Marker 已标记待复核）'
+      : '已核对文件内容并恢复工程（共 ' + panels.length + ' 个 Panel）') + newNote
+  )
 }
 
 async function save(blob, name) {
