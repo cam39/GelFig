@@ -483,7 +483,14 @@ function savePrefs() {
 }
 
 function normalizeAntibodyRecord(item = {}) {
+  const out = {}
+  if (item && typeof item === 'object') {
+    for (const [k, v] of Object.entries(item)) {
+      if (typeof v === 'string' || typeof v === 'number') out[k] = String(v).trim()
+    }
+  }
   return {
+    ...out,
     id: item.id || 'ab-' + crypto.randomUUID(),
     protein: String(item.protein || '').trim(),
     brand: String(item.brand || '').trim(),
@@ -498,6 +505,51 @@ function normalizeAntibodyRecord(item = {}) {
     url: String(item.url || '').trim(),
     notes: String(item.notes || '').trim(),
   }
+}
+
+const AB_COLS_KEY = 'gelfig_ab_cols_v1'
+const DEFAULT_AB_COLS = [
+  { key: 'protein', label: '目标蛋白*', ph: '蛋白*', w: 108, required: true },
+  { key: 'brand', label: '品牌', ph: '品牌', w: 96 },
+  { key: 'catalog', label: '货号', ph: '货号', w: 100 },
+  { key: 'host', label: '宿主种属', ph: '宿主', w: 82 },
+  { key: 'reactivity', label: '反应种属', ph: '反应种属', w: 96 },
+  { key: 'mw', label: '分子量(kDa)', ph: 'kDa', w: 96 },
+  { key: 'dilution', label: '稀释比', ph: '稀释比', w: 84 },
+  { key: 'location', label: '存放位置', ph: '存放位置', w: 96 },
+  { key: 'url', label: '官网链接', ph: '官网链接', w: 110 },
+  { key: 'notes', label: '备注', ph: '备注', w: 110 },
+]
+
+function loadAbCols() {
+  try {
+    const raw = localStorage.getItem(AB_COLS_KEY)
+    if (raw) {
+      const arr = JSON.parse(raw)
+      if (Array.isArray(arr) && arr.length) {
+        const clean = arr
+          .filter((c) => c && typeof c.key === 'string' && c.key.trim() && typeof c.label === 'string' && c.label.trim())
+          .map((c) => ({
+            key: c.key.trim(),
+            label: c.label.trim(),
+            ph: String(c.ph || c.label).trim(),
+            w: Number(c.w) > 48 ? Number(c.w) : 96,
+            required: c.key.trim() === 'protein',
+          }))
+        if (!clean.some((c) => c.key === 'protein')) clean.unshift({ ...DEFAULT_AB_COLS[0] })
+        return clean
+      }
+    }
+  } catch {}
+  return DEFAULT_AB_COLS.map((c) => ({ ...c }))
+}
+
+let abCols = loadAbCols()
+
+function saveAbCols() {
+  try {
+    localStorage.setItem(AB_COLS_KEY, JSON.stringify(abCols))
+  } catch {}
 }
 
 function loadAntibodies() {
@@ -8545,28 +8597,17 @@ function buildAntibodyTableRows() {
     : antibodies
   if (!list.length) {
     return (
-      '<tr><td colspan="12" class="muted" style="text-align:center;padding:22px">' +
-      (q ? '未找到匹配的抗体记录' : '暂无抗体记录，点击上方「＋ 新增一行」开始录入，或导入 CSV / JSON') +
+      '<tr><td colspan="' +
+      (abCols.length + 1) +
+      '" class="muted" style="text-align:center;padding:22px">' +
+      (q ? '未找到匹配的抗体记录' : '暂无抗体记录，点击「＋ 新增一行」或在任意格直接 ⌘/Ctrl+V 从 Excel 整表粘贴') +
       '</td></tr>'
     )
   }
-  const cols = [
-    ['protein', '蛋白*'],
-    ['brand', '品牌'],
-    ['catalog', '货号'],
-    ['host', '宿主'],
-    ['reactivity', '反应种属'],
-    ['mw', 'kDa'],
-    ['dilution', '稀释比'],
-    ['diluent', '稀释液'],
-    ['location', '存放位置'],
-    ['url', '官网链接'],
-    ['notes', '备注'],
-  ]
   return list
     .map((ab) => {
-      const cells = cols
-        .map(([k, ph]) => {
+      const cells = abCols
+        .map(({ key: k, ph }) => {
           const linkBtn =
             k === 'url' && /^https?:\/\//i.test(ab.url)
               ? '<a class="ab-link" href="' +
@@ -8577,11 +8618,11 @@ function buildAntibodyTableRows() {
             '<td><div class="ab-cell"><input type="text" data-ab-id="' +
             esc(ab.id) +
             '" data-ab-col="' +
-            k +
+            esc(k) +
             '" value="' +
             esc(ab[k] || '') +
             '" placeholder="' +
-            ph +
+            esc(ph) +
             '">' +
             linkBtn +
             '</div></td>'
@@ -8600,27 +8641,15 @@ function buildAntibodyTableRows() {
 }
 
 function openAntibodyDialog() {
-  const headers = [
-    ['目标蛋白*', 104],
-    ['品牌', 92],
-    ['货号', 96],
-    ['宿主种属', 82],
-    ['反应种属', 86],
-    ['分子量(kDa)', 88],
-    ['稀释比', 80],
-    ['稀释液', 82],
-    ['存放位置', 94],
-    ['官网链接', 110],
-    ['备注', 110],
-  ]
   dialog(
     '本地 WB 抗体库 · 表格模式（' + antibodies.length + ' 条）',
     '<div class="row" style="justify-content:space-between;flex-wrap:wrap;margin-bottom:10px">' +
-      '<input id="ab-search" type="search" class="txt" style="width:240px" value="' +
+      '<input id="ab-search" type="search" class="txt" style="width:220px" value="' +
       esc(abSearch) +
       '" placeholder="搜索蛋白 / 品牌 / 货号 / 存放位置…">' +
       row(
         btn('addabrow', '＋ 新增一行', 'primary') +
+          btn('addabcol', '＋ 新增列', 'outline', '在表头新增自定义列') +
           btn('copyabtable', '复制表格', 'outline', '复制当前抗体库为制表符表格，可直接粘贴进 Excel', !antibodies.length) +
           btn('exportabcsv', '导出 CSV', 'outline', '', !antibodies.length) +
           btn('exportab', '导出 JSON', 'outline', '', !antibodies.length) +
@@ -8629,17 +8658,32 @@ function openAntibodyDialog() {
       ) +
       '</div>' +
       '<div class="ab-sheet-wrap"><table class="ab-sheet" data-col-tbl="ab-sheet" data-excel-grid="1"><thead><tr>' +
-      headers
+      abCols
         .map(
-          ([label, w]) =>
-            '<th style="width:' + w + 'px;min-width:52px">' + label + '<span class="col-resizer"></span></th>',
+          (col) =>
+            '<th style="width:' +
+            col.w +
+            'px;min-width:56px"><div class="ab-th-inner"><span class="ab-th-lbl" title="' +
+            esc(col.label) +
+            '">' +
+            esc(col.label) +
+            '</span><span class="ab-th-ops">' +
+            '<button type="button" data-act="abrenamecol:' +
+            esc(col.key) +
+            '" title="重命名此列">✎</button>' +
+            (!col.required
+              ? '<button type="button" class="del" data-act="abdelcol:' +
+                esc(col.key) +
+                '" title="删除此列">×</button>'
+              : '') +
+            '</span></div><span class="col-resizer"></span></th>',
         )
         .join('') +
       '<th style="width:36px"></th>' +
       '</tr></thead><tbody id="ab-tbody">' +
       buildAntibodyTableRows() +
       '</tbody></table></div>' +
-      '<p class="muted" style="margin:8px 0 0">真 Excel 交互：拖拽或 Shift+点击连选单元格，Delete 批量清空，⌘/Ctrl+C 复制选区；拖动表头右侧边缘可调列宽。</p>',
+      '<p class="muted" style="margin:8px 0 0">真 Excel 交互：点任意单元格可直接 <b>⌘/Ctrl+V 从 Excel 整表粘贴</b>（自动识别表头并扩行）；支持拖拽/Shift 连选、Delete 清空、⌘/Ctrl+C 复制；悬停表头可改名或删列，拖边缘可调列宽。</p>',
     false,
     true,
   )
@@ -9509,13 +9553,48 @@ function run(action) {
     return
   }
   if (a === 'copyabtable') {
-    const cols = ['protein', 'brand', 'catalog', 'host', 'dilution', 'mw', 'lot', 'location', 'notes']
-    const head = ['目标蛋白', '品牌', '货号', '种属', '稀释比', '理论kDa', '批号', '存放位置', '备注']
+    const cols = abCols.map((c) => c.key)
+    const head = abCols.map((c) => c.label)
     const rows = [
       head,
       ...antibodies.map((ab) => cols.map((k) => String(ab[k] ?? ''))),
     ]
     copyTableMatrix(rows, '已复制 ' + antibodies.length + ' 条抗体记录（支持 Excel 与 Word / PPT 表格粘贴）')
+    return
+  }
+  if (a === 'addabcol') {
+    const label = prompt('输入新列名（例如：批号 / 克隆号 / 稀释液 / 购入日期）：')
+    if (!label || !label.trim()) return
+    const clean = label.trim()
+    if (abCols.some((c) => c.label === clean)) return toast('已存在同名列「' + clean + '」')
+    const key = 'c_' + Date.now().toString(36)
+    abCols.push({ key, label: clean, ph: clean, w: 96 })
+    saveAbCols()
+    openAntibodyDialog()
+    toast('已新增列「' + clean + '」')
+    return
+  }
+  if (a === 'abrenamecol') {
+    const col = abCols.find((c) => c.key === v)
+    if (!col) return
+    const next = prompt('修改列名称：', col.label)
+    if (!next || !next.trim() || next.trim() === col.label) return
+    col.label = next.trim()
+    col.ph = col.label.replace(/\*$/, '')
+    saveAbCols()
+    openAntibodyDialog()
+    toast('已重命名为「' + col.label + '」')
+    return
+  }
+  if (a === 'abdelcol') {
+    const idx = abCols.findIndex((c) => c.key === v)
+    if (idx < 0 || abCols[idx].required) return
+    const col = abCols[idx]
+    if (!confirm('确定隐藏/删除列「' + col.label + '」吗？（已有数据仍保留在记录中，随时可导出 JSON 查看）')) return
+    abCols.splice(idx, 1)
+    saveAbCols()
+    openAntibodyDialog()
+    toast('已删除列「' + col.label + '」')
     return
   }
   if (a === 'archOpenBca') {
@@ -9818,6 +9897,103 @@ function run(action) {
     archiveProjectFilter = projName
     archiveSectionFilter = clean
     return openArchiveDialog(false)
+  }
+  if (a === 'archMoveSec') {
+    const dir = Number(v)
+    const projObj = archiveTree.find((p) => p.name === archiveProjectFilter)
+    if (!projObj || archiveSectionFilter === 'ALL') return
+    const idx = projObj.sections.indexOf(archiveSectionFilter)
+    const nextIdx = idx + dir
+    if (idx < 0 || nextIdx < 0 || nextIdx >= projObj.sections.length) return
+    const [moved] = projObj.sections.splice(idx, 1)
+    projObj.sections.splice(nextIdx, 0, moved)
+    saveArchiveProjectTree(archiveTree)
+    return openArchiveDialog(false)
+  }
+  if (a === 'archRenameSec') {
+    const projObj = archiveTree.find((p) => p.name === archiveProjectFilter)
+    if (!projObj || archiveSectionFilter === 'ALL') return
+    const oldSec = archiveSectionFilter
+    const next = prompt('重命名板块「' + oldSec + '」为：', oldSec)
+    if (!next || !next.trim() || next.trim() === oldSec) return
+    const clean = next.trim()
+    if (projObj.sections.includes(clean)) return toast('该课题下已存在板块「' + clean + '」')
+    const idx = projObj.sections.indexOf(oldSec)
+    if (idx >= 0) projObj.sections[idx] = clean
+    saveArchiveProjectTree(archiveTree)
+    archiveSectionFilter = clean
+    return task(async () => {
+      for (const e of archiveCache) {
+        if ((e.project || '默认课题') === archiveProjectFilter && (e.section || '未分类') === oldSec) {
+          e.section = clean
+          await putArchiveEntry(e)
+        }
+      }
+      await openArchiveDialog(true)
+      return '已将板块重命名为「' + clean + '」'
+    })
+  }
+  if (a === 'archDelSec') {
+    const projObj = archiveTree.find((p) => p.name === archiveProjectFilter)
+    if (!projObj || archiveSectionFilter === 'ALL' || archiveSectionFilter === '未分类') return
+    const delSec = archiveSectionFilter
+    if (!confirm('确定删除板块「' + delSec + '」吗？该板块下已有归档条目会自动移至「未分类」，不会丢失。')) return
+    projObj.sections = projObj.sections.filter((sc) => sc !== delSec)
+    if (!projObj.sections.includes('未分类')) projObj.sections.push('未分类')
+    saveArchiveProjectTree(archiveTree)
+    archiveSectionFilter = 'ALL'
+    return task(async () => {
+      for (const e of archiveCache) {
+        if ((e.project || '默认课题') === archiveProjectFilter && (e.section || '未分类') === delSec) {
+          e.section = '未分类'
+          await putArchiveEntry(e)
+        }
+      }
+      await openArchiveDialog(true)
+      return '已删除板块「' + delSec + '」（条目已移至未分类）'
+    })
+  }
+  if (a === 'archRenameProj') {
+    if (archiveProjectFilter === 'ALL' || archiveProjectFilter === '默认课题') return
+    const projObj = archiveTree.find((p) => p.name === archiveProjectFilter)
+    if (!projObj) return
+    const oldName = projObj.name
+    const next = prompt('重命名课题「' + oldName + '」为：', oldName)
+    if (!next || !next.trim() || next.trim() === oldName) return
+    const clean = next.trim()
+    if (archiveTree.some((p) => p.name === clean)) return toast('已存在同名课题「' + clean + '」')
+    projObj.name = clean
+    saveArchiveProjectTree(archiveTree)
+    archiveProjectFilter = clean
+    return task(async () => {
+      for (const e of archiveCache) {
+        if ((e.project || '默认课题') === oldName) {
+          e.project = clean
+          await putArchiveEntry(e)
+        }
+      }
+      await openArchiveDialog(true)
+      return '已将课题重命名为「' + clean + '」'
+    })
+  }
+  if (a === 'archDelProj') {
+    if (archiveProjectFilter === 'ALL' || archiveProjectFilter === '默认课题') return
+    const delName = archiveProjectFilter
+    if (!confirm('确定删除课题「' + delName + '」吗？该课题下的归档条目会自动移至「默认课题」，不会丢失。')) return
+    archiveTree = archiveTree.filter((p) => p.name !== delName)
+    saveArchiveProjectTree(archiveTree)
+    archiveProjectFilter = 'ALL'
+    archiveSectionFilter = 'ALL'
+    return task(async () => {
+      for (const e of archiveCache) {
+        if ((e.project || '默认课题') === delName) {
+          e.project = '默认课题'
+          await putArchiveEntry(e)
+        }
+      }
+      await openArchiveDialog(true)
+      return '已删除课题「' + delName + '」（条目已移至默认课题）'
+    })
   }
   if (a === 'archView') {
     archiveViewMode = v === 'table' ? 'table' : 'grid'
@@ -10534,36 +10710,12 @@ function run(action) {
     return
   }
   if (a === 'exportabcsv') {
-    const keys = [
-      'protein',
-      'brand',
-      'catalog',
-      'host',
-      'reactivity',
-      'mw',
-      'dilution',
-      'diluent',
-      'location',
-      'url',
-      'notes',
-    ]
-    const headers = [
-      'Target_Protein',
-      'Brand',
-      'Catalog',
-      'Host',
-      'Reactivity',
-      'MW_kDa',
-      'Dilution',
-      'Diluent',
-      'Storage_Location',
-      'URL',
-      'Notes',
-    ]
+    const keys = abCols.map((c) => c.key)
+    const headers = abCols.map((c) => c.label)
     const q = (val) => '"' + String(val || '').replace(/"/g, '""') + '"'
     const csv =
       '\uFEFF' +
-      [headers.join(','), ...antibodies.map((ab) => keys.map((k) => q(ab[k])).join(','))].join('\n')
+      [headers.map(q).join(','), ...antibodies.map((ab) => keys.map((k) => q(ab[k])).join(','))].join('\n')
     save(new Blob([csv], { type: 'text/csv;charset=utf-8' }), 'GelFig-Antibodies.csv')
     return
   }
@@ -13253,6 +13405,10 @@ async function saveCurrentPanelToArchive() {
   }
   await putArchiveEntry(entry)
   archiveCache = await listArchiveEntries()
+  if (archiveStatusFilter !== 'ALL' && archiveStatusFilter !== entry.status) archiveStatusFilter = 'ALL'
+  if (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== proj) archiveProjectFilter = proj
+  if (archiveSectionFilter !== 'ALL' && archiveSectionFilter !== section) archiveSectionFilter = section
+  if (archiveProteinFilter !== 'ALL' && !(entry.proteins || []).includes(archiveProteinFilter)) archiveProteinFilter = 'ALL'
   $('dialog').close()
   toast('已归档至「' + proj + ' / ' + section + '」')
 }
@@ -13458,13 +13614,15 @@ function buildArchiveBodyHtml() {
           (e.conclusion
             ? '<div class="arch-conclusion" title="' + esc(e.conclusion) + '">' + esc(e.conclusion) + '</div>'
             : '') +
-          '<div class="arch-meta">' +
-          (e.date ? '<span>' + esc(e.date) + '</span>' : '') +
-          (e.cellLine ? '<span>' + esc(e.cellLine) + '</span>' : '') +
-          '<span>' +
-          esc((e.proteins || []).slice(0, 5).join(' · ')) +
-          ((e.proteins || []).length > 5 ? ' …' : '') +
-          '</span></div>' +
+          ((e.sourceFolder || e.projectFileName)
+            ? '<div class="arch-src-line" data-act="copySrcMeta:' +
+              esc(e.sourceFolder || e.projectFileName) +
+              '" title="源目录/文件名（点击复制）：' +
+              esc(e.sourceFolder || e.projectFileName) +
+              '">📁 ' +
+              esc(e.sourceFolder || e.projectFileName) +
+              '</div>'
+            : '') +
           '<div class="arch-foot">' +
           btn('archPreview:' + e.id, '详情', 'link') +
           btn('archReuse:' + e.id, '复用条件', 'link') +
@@ -13517,7 +13675,13 @@ async function openArchiveDialog(reload = true) {
         ),
       )
       .join('') +
-    btn('archAddProj', '+ 新建课题', 'arch-pill')
+    btn('archAddProj', '+ 新建课题', 'arch-pill') +
+    (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== '默认课题'
+      ? '<span class="arch-sec-ops">' +
+        btn('archRenameProj', '改名', '', '重命名当前课题') +
+        btn('archDelProj', '删除', 'danger', '删除当前课题（条目移至默认课题）') +
+        '</span>'
+      : '')
 
   // Second-level Section / Figure bar
   let secBarHtml = ''
@@ -13530,6 +13694,7 @@ async function openArchiveDialog(reload = true) {
       countBySec.set(sc, (countBySec.get(sc) || 0) + 1)
     }
     const secList = curProjObj?.sections || ['未分类']
+    const selSecIdx = archiveSectionFilter !== 'ALL' ? secList.indexOf(archiveSectionFilter) : -1
     secBarHtml =
       '<div class="arch-sections">' +
       '<span class="muted" style="font-size:11px;margin-right:4px">板块:</span>' +
@@ -13548,6 +13713,14 @@ async function openArchiveDialog(reload = true) {
         )
         .join('') +
       btn('archAddSec', '+ 新建板块', 'arch-sec-pill') +
+      (selSecIdx >= 0
+        ? '<span class="arch-sec-ops">' +
+          btn('archMoveSec:-1', '←', '', '向左移动板块', selSecIdx <= 0) +
+          btn('archMoveSec:1', '→', '', '向右移动板块', selSecIdx >= secList.length - 1) +
+          btn('archRenameSec', '改名', '', '重命名当前板块') +
+          (archiveSectionFilter !== '未分类' ? btn('archDelSec', '删除', 'danger', '删除当前板块（条目移至未分类）') : '') +
+          '</span>'
+        : '') +
       '</div>'
   }
 
@@ -14128,23 +14301,41 @@ async function restoreIntoSinglePanel(targetPanel, data, fileName = '') {
   if (!['GelFig/1', 'GelFig/2', 'GelFig/3', 'GelFig/4'].includes(fmt)) return false
   const rawPanels = fmt === 'GelFig/4' || fmt === 'GelFig/3' ? data.panels : [data.panel]
   if (!Array.isArray(rawPanels) || !rawPanels.length) return false
-  const srcPanel = rawPanels[0]
-  if (!srcPanel || !Array.isArray(srcPanel.rows)) return false
 
   const panelFileSet = new Set(targetPanel.fileIds || [])
+  const restrictToPanel = panelFileSet.size > 0
   const findLocalMatch = (id, merge) => {
     try {
       const [path, name, hash] = JSON.parse(id)
       const candidates = files.filter((f) => f.merge === merge && f.hash === hash && f.file.name === name)
-      return (
-        candidates.find((f) => panelFileSet.has(f.id)) ||
-        candidates.find((f) => f.path === path) ||
-        (candidates.length === 1 ? candidates[0] : null)
-      )
+      const inPanel = candidates.find((f) => panelFileSet.has(f.id))
+      if (restrictToPanel) return inPanel || null
+      return inPanel || candidates.find((f) => f.path === path) || (candidates.length === 1 ? candidates[0] : null)
     } catch {
       return null
     }
   }
+
+  // Pick the panel in rawPanels that actually matches targetPanel's imported files / folder (never blindly rawPanels[0])
+  let srcPanel = null
+  let bestScore = -1
+  for (const cand of rawPanels) {
+    if (!cand || !Array.isArray(cand.rows)) continue
+    let matchedRows = 0
+    for (const r of cand.rows) {
+      if (r.raw && findLocalMatch(r.raw, false)) matchedRows++
+    }
+    const folderMatch =
+      (targetPanel.sourceFolder && cand.sourceFolder && targetPanel.sourceFolder === cand.sourceFolder) ||
+      (targetPanel.name && cand.name && targetPanel.name === cand.name)
+    if (restrictToPanel && cand.rows.length > 0 && matchedRows === 0) continue
+    const score = matchedRows * 10 + (folderMatch ? 5 : 0)
+    if (score > bestScore) {
+      bestScore = score
+      srcPanel = cand
+    }
+  }
+  if (!srcPanel || !Array.isArray(srcPanel.rows)) return false
 
   const migratedRows = []
   for (const r of srcPanel.rows) {
@@ -16516,5 +16707,181 @@ function initUniversalExcelGrid() {
         paintXlSelection(_xlState.table, { r: pos.r + dr, c: pos.c }, { r: pos.r + dr, c: pos.c })
       }
     }
+  })
+
+  // Parse Excel TSV clipboard (handles quoted cells and embedded newlines)
+  function parseExcelTsv(raw) {
+    const s = String(raw || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+    const rows = []
+    let row = []
+    let cell = ''
+    let inQ = false
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i]
+      if (inQ) {
+        if (ch === '"' && s[i + 1] === '"') {
+          cell += '"'
+          i++
+        } else if (ch === '"') {
+          inQ = false
+        } else {
+          cell += ch
+        }
+      } else if (ch === '"' && cell === '') {
+        inQ = true
+      } else if (ch === '\t') {
+        row.push(cell)
+        cell = ''
+      } else if (ch === '\n') {
+        row.push(cell)
+        rows.push(row)
+        row = []
+        cell = ''
+      } else {
+        cell += ch
+      }
+    }
+    if (cell !== '' || row.length > 0) {
+      row.push(cell)
+      rows.push(row)
+    }
+    // Drop trailing completely empty rows
+    while (rows.length && rows[rows.length - 1].every((c) => !String(c || '').trim())) rows.pop()
+    return rows
+  }
+
+  // Universal Excel multi-cell paste for all data-excel-grid="1" tables (Antibody Library, Quant, etc.)
+  document.addEventListener('paste', (e) => {
+    const target = e.target
+    // Skip inputs that already have a dedicated paste handler (e.g. BCA or lane condition cells)
+    if (target?.onpaste || target?.dataset?.key?.startsWith('cell:')) return
+    const abTbl =
+      target?.closest?.('table.ab-sheet[data-excel-grid="1"]') ||
+      ($('dialog')?.open && !['INPUT', 'TEXTAREA'].includes(target?.tagName)
+        ? $('dialog table.ab-sheet[data-excel-grid="1"]')
+        : null)
+    const rawText = e.clipboardData?.getData('text/plain') || ''
+    if (!rawText) return
+
+    if (abTbl) {
+      const grid = parseExcelTsv(rawText)
+      const isMulti = grid.length > 1 || (grid[0] && grid[0].length > 1)
+      // Allow single-cell paste into normal input unless pasting into an empty table or multi-cell range
+      if (!isMulti && target?.tagName === 'INPUT' && target.dataset?.abId) return
+      if (!grid.length) return
+      e.preventDefault()
+
+      // Smart header detection: match Excel first row against current abCols labels & known aliases
+      const normHdr = (h) =>
+        String(h || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[\s*()（）_]+/g, '')
+      const aliasMap = new Map([
+        ['目标蛋白', 'protein'], ['蛋白', 'protein'], ['protein', 'protein'], ['targetprotein', 'protein'],
+        ['品牌', 'brand'], ['brand', 'brand'],
+        ['货号', 'catalog'], ['catalog', 'catalog'], ['cat', 'catalog'], ['cat#', 'catalog'],
+        ['宿主种属', 'host'], ['宿主', 'host'], ['种属', 'host'], ['host', 'host'],
+        ['反应种属', 'reactivity'], ['reactivity', 'reactivity'],
+        ['分子量kda', 'mw'], ['分子量', 'mw'], ['理论kda', 'mw'], ['kda', 'mw'], ['mw', 'mw'], ['mwkda', 'mw'],
+        ['稀释比', 'dilution'], ['dilution', 'dilution'],
+        ['稀释液', 'diluent'], ['diluent', 'diluent'],
+        ['存放位置', 'location'], ['位置', 'location'], ['location', 'location'], ['storagelocation', 'location'],
+        ['官网链接', 'url'], ['链接', 'url'], ['url', 'url'],
+        ['备注', 'notes'], ['notes', 'notes'],
+      ])
+      for (const col of abCols) {
+        aliasMap.set(normHdr(col.label), col.key)
+        aliasMap.set(normHdr(col.key), col.key)
+      }
+
+      const firstRow = grid[0] || []
+      const mappedFirst = firstRow.map((h) => aliasMap.get(normHdr(h)) || null)
+      const headerMatches = mappedFirst.filter(Boolean).length
+      const hasHeader = headerMatches >= 2 && grid.length >= 2
+      const dataRows = hasHeader ? grid.slice(1) : grid
+
+      // Determine starting row and starting column
+      let startRow = 0
+      let startCol = 0
+      const curAbId = target?.dataset?.abId
+      const curAbCol = target?.dataset?.abCol
+      if (curAbId) {
+        const idx = antibodies.findIndex((a) => a.id === curAbId)
+        if (idx >= 0) startRow = idx
+      } else if (_xlState.table === abTbl && _xlState.anchor) {
+        startRow = Math.max(0, _xlState.anchor.r)
+        startCol = Math.max(0, _xlState.anchor.c)
+      } else {
+        startRow = antibodies.length
+      }
+      if (curAbCol) {
+        const cIdx = abCols.findIndex((c) => c.key === curAbCol)
+        if (cIdx >= 0) startCol = cIdx
+      }
+
+      let pastedCount = 0
+      for (let rOff = 0; rOff < dataRows.length; rOff++) {
+        const rCells = dataRows[rOff]
+        if (!rCells || rCells.every((c) => !String(c || '').trim())) continue
+        const targetIdx = startRow + rOff
+        while (antibodies.length <= targetIdx) {
+          antibodies.push(normalizeAntibodyRecord({}))
+        }
+        const rec = antibodies[targetIdx]
+        if (hasHeader) {
+          rCells.forEach((val, cIdx) => {
+            const k = mappedFirst[cIdx]
+            if (k) rec[k] = String(val || '').trim()
+          })
+        } else {
+          rCells.forEach((val, cIdx) => {
+            const col = abCols[startCol + cIdx]
+            if (col) rec[col.key] = String(val || '').trim()
+          })
+        }
+        pastedCount++
+      }
+      saveAntibodies()
+      const tb = $('#ab-tbody')
+      if (tb) tb.innerHTML = buildAntibodyTableRows()
+      syncAntibodyDialogMeta()
+      if (mode === 1 && draft) refreshAsideOnly()
+      else if (mode === 2) render()
+      toast(
+        '已从 Excel 粘贴 ' +
+          pastedCount +
+          ' 行抗体记录' +
+          (hasHeader ? '（已自动识别表头并匹配列）' : ''),
+      )
+      return
+    }
+
+    // Generic multi-cell paste for any other data-excel-grid="1" table with editable inputs
+    const tbl = target?.closest?.('table[data-excel-grid="1"]')
+    const td = target?.closest?.('tbody td')
+    if (!tbl || !td) return
+    const grid = parseExcelTsv(rawText)
+    if (grid.length <= 1 && (!grid[0] || grid[0].length <= 1)) return
+    const pos = getTdCoords(td)
+    const tbody = tbl.tBodies?.[0]
+    if (!pos || !tbody) return
+    e.preventDefault()
+    let filled = 0
+    for (let rOff = 0; rOff < grid.length; rOff++) {
+      const tr = tbody.rows[pos.r + rOff]
+      if (!tr) break
+      for (let cOff = 0; cOff < grid[rOff].length; cOff++) {
+        const cellTd = tr.cells[pos.c + cOff]
+        const inp = cellTd?.querySelector('input:not([disabled])')
+        if (inp) {
+          inp.value = String(grid[rOff][cOff] || '').trim()
+          inp.dispatchEvent(new Event('input', { bubbles: true }))
+          inp.dispatchEvent(new Event('change', { bubbles: true }))
+          filled++
+        }
+      }
+    }
+    if (filled > 0) toast('已粘贴 ' + filled + ' 个单元格')
   })
 }

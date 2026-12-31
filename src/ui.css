@@ -2611,38 +2611,135 @@ footer {
 }
 .arch-thumb {
   height: 128px;
+  min-height: 128px;
+  flex-shrink: 0;
+  overflow: hidden;
   background: #ffffff;
   border-bottom: 1px solid var(--line);
-  display: grid;
-  place-items: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   padding: 6px;
   cursor: pointer;
 }
 .arch-thumb img {
+  display: block;
   max-width: 100%;
-  max-height: 100%;
+  max-height: 114px;
+  width: auto;
+  height: auto;
   object-fit: contain;
 }
 .arch-body {
   padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   flex: 1;
+  min-width: 0;
 }
 .arch-title {
   font-size: 13px;
   font-weight: 650;
+  line-height: 1.35;
   color: var(--tx);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .arch-meta {
   font-size: 11.5px;
   color: var(--g);
   line-height: 1.45;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.arch-src-line {
+  font-size: 11.5px;
+  color: var(--g);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: var(--soft);
+  cursor: pointer;
+}
+.arch-src-line:hover {
+  color: var(--b);
+  background: var(--weak);
+}
+.arch-sec-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding-left: 8px;
+}
+.arch-sec-ops button {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--p);
+  color: var(--g);
+  height: 22px;
+}
+.arch-sec-ops button:hover:not(:disabled) {
+  border-color: var(--b);
+  color: var(--b);
+}
+.arch-sec-ops button.danger:hover:not(:disabled) {
+  border-color: #dc2626;
+  color: #dc2626;
+}
+.ab-sheet th .ab-th-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding-right: 4px;
+  min-width: 0;
+}
+.ab-sheet th .ab-th-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ab-sheet th .ab-th-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  flex-shrink: 0;
+}
+.ab-sheet th:hover .ab-th-ops {
+  opacity: 1;
+}
+.ab-sheet th .ab-th-ops button {
+  border: none;
+  background: transparent;
+  color: var(--g);
+  font-size: 11px;
+  padding: 0 3px;
+  height: 18px;
+  line-height: 18px;
+  border-radius: 4px;
+}
+.ab-sheet th .ab-th-ops button:hover {
+  background: var(--weak);
+  color: var(--b);
+}
+.ab-sheet th .ab-th-ops button.del:hover {
+  background: color-mix(in srgb, #dc2626 12%, transparent);
+  color: #dc2626;
 }
 .arch-actions {
   display: flex;
