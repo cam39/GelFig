@@ -9953,8 +9953,19 @@ function run(action) {
       return '已删除板块「' + delSec + '」（条目已移至未分类）'
     })
   }
+  if (a === 'archMoveProj') {
+    if (archiveProjectFilter === 'ALL') return
+    const dir = Number(v) || 0
+    const idx = archiveTree.findIndex((p) => p.name === archiveProjectFilter)
+    const nextIdx = idx + dir
+    if (idx < 0 || nextIdx < 0 || nextIdx >= archiveTree.length) return
+    const [moved] = archiveTree.splice(idx, 1)
+    archiveTree.splice(nextIdx, 0, moved)
+    saveArchiveProjectTree(archiveTree)
+    return openArchiveDialog(false)
+  }
   if (a === 'archRenameProj') {
-    if (archiveProjectFilter === 'ALL' || archiveProjectFilter === '默认课题') return
+    if (archiveProjectFilter === 'ALL') return
     const projObj = archiveTree.find((p) => p.name === archiveProjectFilter)
     if (!projObj) return
     const oldName = projObj.name
@@ -9977,22 +9988,25 @@ function run(action) {
     })
   }
   if (a === 'archDelProj') {
-    if (archiveProjectFilter === 'ALL' || archiveProjectFilter === '默认课题') return
+    if (archiveProjectFilter === 'ALL') return
+    if (archiveTree.length <= 1) return toast('至少保留一个课题，如需改名请点击「改名」')
     const delName = archiveProjectFilter
-    if (!confirm('确定删除课题「' + delName + '」吗？该课题下的归档条目会自动移至「默认课题」，不会丢失。')) return
-    archiveTree = archiveTree.filter((p) => p.name !== delName)
+    const remaining = archiveTree.filter((p) => p.name !== delName)
+    const fallbackProj = remaining[0].name
+    if (!confirm('确定删除课题「' + delName + '」吗？该课题下的归档条目会自动移至「' + fallbackProj + '」，不会丢失。')) return
+    archiveTree = remaining
     saveArchiveProjectTree(archiveTree)
     archiveProjectFilter = 'ALL'
     archiveSectionFilter = 'ALL'
     return task(async () => {
       for (const e of archiveCache) {
         if ((e.project || '默认课题') === delName) {
-          e.project = '默认课题'
+          e.project = fallbackProj
           await putArchiveEntry(e)
         }
       }
       await openArchiveDialog(true)
-      return '已删除课题「' + delName + '」（条目已移至默认课题）'
+      return '已删除课题「' + delName + '」（条目已移至「' + fallbackProj + '」）'
     })
   }
   if (a === 'archView') {
@@ -13266,7 +13280,7 @@ function getFilteredArchiveEntries() {
     if (archiveProjectFilter !== 'ALL' && (e.project || '默认课题') !== archiveProjectFilter) return false
     if (archiveSectionFilter !== 'ALL' && (e.section || '未分类') !== archiveSectionFilter) return false
     if (archiveStatusFilter !== 'ALL' && (e.status || '候选') !== archiveStatusFilter) return false
-    if (archiveProteinFilter && !(e.proteins || []).includes(archiveProteinFilter)) return false
+    if (archiveProteinFilter && archiveProteinFilter !== 'ALL' && !(e.proteins || []).includes(archiveProteinFilter)) return false
     if (!q) return true
     const hay = [
       e.project,
@@ -13367,7 +13381,7 @@ function openArchiveSaveDialog() {
 
 async function saveCurrentPanelToArchive() {
   const newProj = ($('#arch-save-newproj')?.value || '').trim()
-  const proj = newProj || $('#arch-save-proj')?.value || '默认课题'
+  const proj = newProj || $('#arch-save-proj')?.value || archiveTree[0]?.name || '默认课题'
   const newSec = ($('#arch-save-newsec')?.value || '').trim()
   const section = newSec || $('#arch-save-sec')?.value || '未分类'
   const status = $('#arch-save-status')?.value || '候选'
@@ -13408,7 +13422,7 @@ async function saveCurrentPanelToArchive() {
   if (archiveStatusFilter !== 'ALL' && archiveStatusFilter !== entry.status) archiveStatusFilter = 'ALL'
   if (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== proj) archiveProjectFilter = proj
   if (archiveSectionFilter !== 'ALL' && archiveSectionFilter !== section) archiveSectionFilter = section
-  if (archiveProteinFilter !== 'ALL' && !(entry.proteins || []).includes(archiveProteinFilter)) archiveProteinFilter = 'ALL'
+  if (archiveProteinFilter && !(entry.proteins || []).includes(archiveProteinFilter)) archiveProteinFilter = ''
   $('dialog').close()
   toast('已归档至「' + proj + ' / ' + section + '」')
 }
@@ -13660,6 +13674,7 @@ async function openArchiveDialog(reload = true) {
       if (pr) protFreq.set(pr, (protFreq.get(pr) || 0) + 1)
     }
   }
+  const selProjIdx = archiveProjectFilter !== 'ALL' ? archiveTree.findIndex((p) => p.name === archiveProjectFilter) : -1
   const projPills =
     btn(
       'archProjFilter:ALL',
@@ -13676,10 +13691,12 @@ async function openArchiveDialog(reload = true) {
       )
       .join('') +
     btn('archAddProj', '+ 新建课题', 'arch-pill') +
-    (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== '默认课题'
+    (selProjIdx >= 0
       ? '<span class="arch-sec-ops">' +
+        btn('archMoveProj:-1', '←', '', '向左移动课题', selProjIdx <= 0) +
+        btn('archMoveProj:1', '→', '', '向右移动课题', selProjIdx >= archiveTree.length - 1) +
         btn('archRenameProj', '改名', '', '重命名当前课题') +
-        btn('archDelProj', '删除', 'danger', '删除当前课题（条目移至默认课题）') +
+        (archiveTree.length > 1 ? btn('archDelProj', '删除', 'danger', '删除当前课题（条目移至其他课题）') : '') +
         '</span>'
       : '')
 
