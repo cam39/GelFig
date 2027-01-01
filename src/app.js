@@ -1285,6 +1285,8 @@ function guessFolderName(list) {
   return ''
 }
 
+const isInExportDir = (p) => /(^|\/)GelFig_Export(\/|$)/i.test(p || '')
+
 function splitByImmediateSubfolder(list) {
   // Check if dragged/selected items come from a parent folder containing >= 2 immediate subfolders with TIFFs
   const byRoot = new Map()
@@ -1293,6 +1295,7 @@ function splitByImmediateSubfolder(list) {
     if (parts.length < 2) continue
     const root = parts[0]
     const sub = parts[1]
+    if (sub === 'GelFig_Export') continue
     if (!byRoot.has(root)) byRoot.set(root, new Map())
     const subMap = byRoot.get(root)
     if (!subMap.has(sub)) subMap.set(sub, [])
@@ -1301,18 +1304,21 @@ function splitByImmediateSubfolder(list) {
   if (byRoot.size !== 1) return null
   const [[rootName, subMap]] = Array.from(byRoot.entries())
   const validSubs = Array.from(subMap.entries()).filter(([, items]) =>
-    items.some(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._')),
+    items.some(({ file: f, path }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._') && !isInExportDir(path)),
   )
   if (validSubs.length < 2) return null
   const rootProjects = list.filter((e) => {
     const parts = (e.path || '').split('/').filter(Boolean)
-    return parts.length === 1 && /\.gel\.json$/i.test(e.file.name)
+    return (
+      (parts.length === 1 || (parts.length === 2 && parts[1] === 'GelFig_Export')) &&
+      /\.gel\.json$/i.test(e.file.name)
+    )
   })
   return { rootName, subs: validSubs, rootProjects }
 }
 
 async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
-  const inputs = list.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._'))
+  const inputs = list.filter(({ file: f, path }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._') && !isInExportDir(path))
   const projects = list.filter((e) => /\.gel\.json$/i.test(e.file.name))
   // Multi-subfolder batch import: 1 parent folder -> N subfolders -> auto-create N Panels
   const multi = splitByImmediateSubfolder(list)
@@ -1342,7 +1348,7 @@ async function handleIncomingFiles(list, skipped = [], isFileProto = false) {
         syncActivePanel()
       }
       createdPanels.push({ panel: targetPanel, subName, subItems })
-      const subTiffs = subItems.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._'))
+      const subTiffs = subItems.filter(({ file: f, path }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._') && !isInExportDir(path))
       const beforeIssues = batchIssues.length
       await ingest(subTiffs, [], false, '', '', isFileProto, true, batchIssues)
       totalAdded += Math.max(0, subTiffs.length - (batchIssues.length - beforeIssues))
@@ -1504,7 +1510,7 @@ async function ingest(
   issuesOut = null,
   projectMode = 'auto',
 ) {
-  const inputs = list.filter(({ file: f }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._')),
+  const inputs = list.filter(({ file: f, path }) => /\.tiff?$/i.test(f.name) && !f.name.startsWith('._') && !isInExportDir(path)),
     projects = list.filter((e) => /\.gel\.json$/i.test(e.file.name))
   issues = [...skipped]
   if (!inputs.length && !projects.length) {
@@ -8027,13 +8033,14 @@ async function pickFolderWithFSA() {
     persistDirHandle('export', dirHandle)
     const list = []
     const subHandles = new Map()
-    const walk = async (handle, prefix, depth = 0) => {
+    const walk = async (handle, prefix, depth = 0, inExportDir = false) => {
       for await (const [name, entry] of handle.entries()) {
-        if (name.startsWith('.') || name === 'GelFig_Export') continue
+        if (name.startsWith('.')) continue
+        const isExportFolder = entry.kind === 'directory' && name === 'GelFig_Export'
         if (entry.kind === 'directory') {
-          if (depth === 0) subHandles.set(name, entry)
-          await walk(entry, prefix + name + '/', depth + 1)
-        } else if (/\.(tiff?|gel\.json|json)$/i.test(name)) {
+          if (depth === 0 && !isExportFolder && !inExportDir) subHandles.set(name, entry)
+          await walk(entry, prefix + name + '/', depth + 1, inExportDir || isExportFolder)
+        } else if (inExportDir ? /\.gel\.json$/i.test(name) : /\.(tiff?|gel\.json|json)$/i.test(name)) {
           const file = await entry.getFile()
           try {
             Object.defineProperty(file, 'webkitRelativePath', {
