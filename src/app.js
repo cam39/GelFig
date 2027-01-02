@@ -850,7 +850,7 @@ let panels = [makePanel('Panel A', 'A')],
   exportCoSaveJson = _savedExpPrefs.coSaveJson !== false,
   exportUseSubfolder = true,
   exportOverwriteJson = _savedExpPrefs.overwriteJson !== false,
-  exportProjectScope = _savedExpPrefs.projectScope === 'current' ? 'current' : 'all',
+  exportProjectScope = _savedExpPrefs.projectScope === 'all' ? 'all' : 'current',
   exportDirHandle = null,
   importedDirHandle = null,
   panelDirHandles = new Map(),
@@ -7655,21 +7655,33 @@ async function restore(data) {
     return { name, file: a.find((f) => f.path === path) || (a.length === 1 ? a[0] : null) }
   }
 
-  // Pre-check missing TIFFs so JSON can be imported before TIFF folder
+  // Pre-check missing TIFFs per-panel so a multi-panel .gel.json can still restore whichever Panel(s) match the imported folder
+  const readyPanels = []
+  const skippedPanels = []
   const missing = []
   for (const p of rawPanels) {
+    const pMissing = []
     for (const r of p?.rows || []) {
       if (r.raw) {
         const m1 = findMatch(r.raw, false)
-        if (!m1.file && !missing.includes(m1.name)) missing.push(m1.name)
+        if (!m1.file && !pMissing.includes(m1.name)) pMissing.push(m1.name)
       }
       if (r.merge) {
         const m2 = findMatch(r.merge, true)
-        if (!m2.file && !missing.includes(m2.name)) missing.push(m2.name)
+        if (!m2.file && !pMissing.includes(m2.name)) pMissing.push(m2.name)
+      }
+    }
+    if (pMissing.length === 0) {
+      readyPanels.push(p)
+    } else {
+      skippedPanels.push(p)
+      for (const nm of pMissing) {
+        if (!missing.includes(nm)) missing.push(nm)
       }
     }
   }
-  if (missing.length) {
+  const hasReadyContent = readyPanels.some((p) => Array.isArray(p?.rows) && p.rows.length > 0)
+  if (skippedPanels.length && !hasReadyContent) {
     pendingProjectData = data
     pendingProjectMissing = missing
     mode = 0
@@ -7679,6 +7691,7 @@ async function restore(data) {
   }
   pendingProjectData = null
   pendingProjectMissing = []
+  const panelsToRestore = skippedPanels.length ? readyPanels : rawPanels
 
   function resolve(id, merge) {
     const { name, file } = findMatch(id, merge)
@@ -7689,8 +7702,8 @@ async function restore(data) {
   const migratedPanels = []
   const restoredCache = []
 
-  for (let pIdx = 0; pIdx < rawPanels.length; pIdx++) {
-    const p = rawPanels[pIdx]
+  for (let pIdx = 0; pIdx < panelsToRestore.length; pIdx++) {
+    const p = panelsToRestore[pIdx]
     check(p && Array.isArray(p.rows) && p.rows.length <= 30)
     check(Array.isArray(p.conditions) && p.conditions.length <= 12)
     check(
@@ -7967,10 +7980,15 @@ async function restore(data) {
       : newlyMergedTotal > 0
         ? '，并自动并入 ' + newlyMergedTotal + ' 张新增原图'
         : ''
+  const skipNote = skippedPanels.length
+    ? '（工程内另有 ' + skippedPanels.length + ' 个其他文件夹的 Panel，已自动跳过）'
+    : ''
   return (
     (fmt === 'GelFig/1'
       ? '已从 GelFig/1 迁移恢复工程（旧手动 Marker 已标记待复核）'
-      : '已核对文件内容并恢复工程（共 ' + panels.length + ' 个 Panel）') + newNote
+      : '已核对文件内容并恢复工程（共 ' + panels.length + ' 个 Panel）') +
+    skipNote +
+    newNote
   )
 }
 
@@ -9085,8 +9103,8 @@ function exportsDialog() {
       esc(natureFigureLabel) +
       '"></label>' +
       '<label class="row" style="gap:5px">工程范围 <select id="export-proj-scope" class="txt" style="height:26px;padding:0 6px;width:auto">' +
-      '<option value="all"' + (exportProjectScope === 'all' ? ' selected' : '') + '>全部 Panel（默认）</option>' +
-      '<option value="current"' + (exportProjectScope === 'current' ? ' selected' : '') + '>仅当前 Panel</option>' +
+      '<option value="current"' + (exportProjectScope === 'current' ? ' selected' : '') + '>仅当前 Panel（推荐）</option>' +
+      '<option value="all"' + (exportProjectScope === 'all' ? ' selected' : '') + '>全部 Panel</option>' +
       '</select></label>' +
       '</div>' +
       '<details class="exp-adv"><summary>高级选项与 Methods 英文片段（已自动记住上次偏好）</summary>' +
