@@ -95,6 +95,7 @@ import {
   labReportPdf,
   submissionZip,
   archiveReportPdf,
+  buildArchiveReportHtml,
 } from './output.js'
 import { zipSync, strToU8 } from 'fflate'
 
@@ -10084,15 +10085,24 @@ function run(action) {
       ? archiveCache.filter((e) => archiveSelectedIds.has(e.id))
       : getFilteredArchiveEntries()
     if (!selected.length) return toast('当前没有可导出的归档记录')
-    return task(async () => {
-      const title =
-        (archiveProjectFilter !== 'ALL' ? archiveProjectFilter : '全部课题') +
-        (archiveSectionFilter !== 'ALL' ? ' · ' + archiveSectionFilter : '') +
-        ' WB 进展简报'
-      const blob = await archiveReportPdf(selected, title)
-      await save(blob, 'GelFig-Progress-Report-' + todayISO() + '.pdf')
-      return '已导出组会进展简报 PDF（共 ' + selected.length + ' 张组图）'
-    })
+    const title =
+      (archiveProjectFilter !== 'ALL' ? archiveProjectFilter : '全部课题') +
+      (archiveSectionFilter !== 'ALL' ? ' · ' + archiveSectionFilter : '') +
+      ' WB 进展简报'
+    const html = buildArchiveReportHtml(selected, title)
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const win = window.open(url, '_blank')
+    if (win) {
+      setTimeout(() => URL.revokeObjectURL(url), 60000)
+      return toast('已在新标签页打开矢量进展简报（共 ' + selected.length + ' 项），点击右上角即可「存储为矢量 PDF」')
+    }
+    const aEl = document.createElement('a')
+    aEl.href = url
+    aEl.download = 'GelFig-Progress-Report-' + todayISO() + '.html'
+    aEl.click()
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
+    return toast('浏览器拦截了弹窗，已直接下载矢量简报 HTML，打开后即可打印存为矢量 PDF')
   }
   if (a === 'archEdit') {
     return openArchiveEditDialog(v)
@@ -13258,9 +13268,9 @@ checkAutoShowChangelog()
 
 // ========== v0.7: Local Multi-Project WB Archive Library, Guide, Changelog & Feedback ==========
 
-async function renderPanelThumbDataUrl(panelObj) {
-  const sc = scene(panelObj, cache)
-  const str = svg(sc)
+async function renderPanelThumbDataUrl(panelObj, prebuiltSc = null, prebuiltSvg = '') {
+  const sc = prebuiltSc || scene(panelObj, cache)
+  const str = prebuiltSvg || svg(sc)
   const img = new Image()
   const blob = new Blob([str], { type: 'image/svg+xml;charset=utf-8' })
   const url = URL.createObjectURL(blob)
@@ -13270,8 +13280,8 @@ async function renderPanelThumbDataUrl(panelObj) {
       img.onerror = rej
       img.src = url
     })
-    const maxW = 720
-    const scale = Math.min(2, maxW / Math.max(1, sc.width))
+    const maxW = 1200
+    const scale = Math.min(2.5, maxW / Math.max(1, sc.width))
     const cw = Math.max(120, Math.round(sc.width * scale))
     const ch = Math.max(80, Math.round(sc.height * scale))
     const c = document.createElement('canvas')
@@ -13415,8 +13425,10 @@ async function saveCurrentPanelToArchive() {
   const conclusion = ($('#arch-save-conclusion')?.value || '').trim()
   const notes = ($('#arch-save-notes')?.value || '').trim()
   ensureArchiveTreeNode(proj, section)
-  toast('正在生成缩略图并写入本地归档库…')
-  const thumbDataUrl = await renderPanelThumbDataUrl(s)
+  toast('正在生成矢量图与缩略图并写入本地归档库…')
+  const sc = scene(s, cache)
+  const figureSvg = svg(sc)
+  const thumbDataUrl = await renderPanelThumbDataUrl(s, sc, figureSvg)
   const proteins = Array.from(new Set(s.rows.map((r) => r.label).filter(Boolean)))
   const groups = Array.from(new Set(s.rows.map((r) => r.group).filter(Boolean)))
   const entry = {
@@ -13438,6 +13450,7 @@ async function saveCurrentPanelToArchive() {
     labNotes: s.labNotes ? { ...s.labNotes } : {},
     conditions: JSON.parse(JSON.stringify(s.conditions || [])),
     bcaSnapshot: s.linkedBca ? JSON.parse(JSON.stringify(s.linkedBca)) : null,
+    figureSvg,
     thumbDataUrl,
     projectJson: project('current'),
     createdAt: Date.now(),

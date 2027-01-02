@@ -75,7 +75,7 @@ import {
   methodsSummaryText,
   computeMembraneViewBox,
 } from '../src/output.js'
-import { encodeTiffRgb } from '../src/output.js'
+import { encodeTiffRgb, buildArchiveReportHtml } from '../src/output.js'
 import { loadArchiveProjectTree, saveArchiveProjectTree } from '../src/archive.js'
 import { unzipSync, strFromU8 } from 'fflate'
 import fs from 'node:fs'
@@ -2187,6 +2187,38 @@ test('labReportPdf · wrapTextLines wraps long CJK/mixed paragraphs cleanly with
     assert.ok(measure(lines[idx]) <= 540, 'continuation lines fit within maxW')
   }
   assert.equal(lines.join('').replace(/\s+/g, ''), longNote.replace(/\s+/g, ''), 'no characters lost')
+})
+
+test('buildArchiveReportHtml · embeds vector SVG, native text, fallback thumb, and zero software watermark', () => {
+  const html = buildArchiveReportHtml(
+    [
+      {
+        project: 'Project Alpha',
+        section: 'Fig 1',
+        title: 'Demo Panel A',
+        status: '已定稿',
+        date: '2026-01-01',
+        proteins: ['Protein X', 'Actin'],
+        cellLine: 'HEK293T',
+        laneCount: 6,
+        conclusion: 'KO reduced cleavage significantly',
+        figureSvg: '<?xml version="1.0"?><svg viewBox="0 0 100 50"><text>Protein X</text></svg>',
+      },
+      {
+        project: 'Project Alpha',
+        section: 'Fig 2',
+        title: 'Legacy Panel B',
+        status: '候选',
+        thumbDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      },
+    ],
+    'Project Alpha WB 进展简报',
+  )
+  assert.ok(html.includes('<svg viewBox="0 0 100 50"><text>Protein X</text></svg>'), 'inline vector SVG preserved')
+  assert.ok(html.includes('KO reduced cleavage significantly'), 'native vector text conclusion included')
+  assert.ok(html.includes('data:image/png;base64,iVBORw0KGgo='), 'legacy entry falls back to thumbDataUrl')
+  assert.ok(html.includes('window.print()'), 'print/save-as-PDF trigger present')
+  assert.ok(!/Created by Cambridge|Powered by Gemini/i.test(html), 'zero software watermark in report HTML')
 })
 
 if (process.env.GF_TEST_DATA)

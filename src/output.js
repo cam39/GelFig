@@ -2691,6 +2691,189 @@ export async function archiveReportPdf(entries, reportTitle = 'WB Progress Repor
   return new Blob([await doc.save()], { type: 'application/pdf' })
 }
 
+// Vector-first A4 Print / Save-as-PDF Progress Report HTML from Archive Library entries
+export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Report') {
+  const escHtml = (s) =>
+    String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+  const list = Array.isArray(entries) ? entries : []
+  const today = new Date().toISOString().slice(0, 10)
+  const legacyCount = list.filter((e) => !(e && typeof e.figureSvg === 'string' && e.figureSvg.includes('<svg'))).length
+  const statusClass = (st) => {
+    const s = st || '候选'
+    if (s === '已定稿') return 'st-final'
+    if (s === '预实验') return 'st-pre'
+    if (s === '阴性/失败') return 'st-neg'
+    return 'st-cand'
+  }
+  const sanitizeSvg = (raw) =>
+    String(raw || '')
+      .replace(/<\?xml[\s\S]*?\?>/gi, '')
+      .replace(/<!DOCTYPE[\s\S]*?>/gi, '')
+      .trim()
+
+  const cardsHtml = list
+    .map((e, idx) => {
+      const hasSvg = typeof e?.figureSvg === 'string' && e.figureSvg.includes('<svg')
+      const figHtml = hasSvg
+        ? '<div class="fig-box fig-svg">' + sanitizeSvg(e.figureSvg) + '</div>'
+        : e?.thumbDataUrl && String(e.thumbDataUrl).startsWith('data:image/')
+          ? '<div class="fig-box fig-img"><img src="' + escHtml(e.thumbDataUrl) + '" alt="' + escHtml(e.title || '') + '"></div>'
+          : '<div class="fig-box fig-empty">暂无组图预览</div>'
+      const metaItems = [
+        e?.proteins?.length ? '<span><b>蛋白：</b>' + escHtml(e.proteins.join(' · ')) + '</span>' : '',
+        e?.cellLine ? '<span><b>细胞系：</b>' + escHtml(e.cellLine) + '</span>' : '',
+        e?.genotype ? '<span><b>基因型：</b>' + escHtml(e.genotype) + '</span>' : '',
+        e?.laneCount ? '<span><b>泳道：</b>' + escHtml(String(e.laneCount)) + ' lanes</span>' : '',
+      ]
+        .filter(Boolean)
+        .join('')
+      const srcLine = [e?.sourceFolder, e?.projectFileName].filter(Boolean).join(' / ')
+      return (
+        '<article class="card">' +
+        '<header class="card-head">' +
+        '<div class="card-head-left">' +
+        '<span class="idx">#' +
+        (idx + 1) +
+        '</span>' +
+        '<span class="pill-proj">' +
+        escHtml((e?.project || '默认课题') + ' / ' + (e?.section || '未分类')) +
+        '</span>' +
+        '<h2 class="card-title">' +
+        escHtml(e?.title || '未命名') +
+        '</h2>' +
+        '</div>' +
+        '<div class="card-head-right">' +
+        '<span class="badge ' +
+        statusClass(e?.status) +
+        '">' +
+        escHtml(e?.status || '候选') +
+        '</span>' +
+        (e?.date ? '<span class="date">' + escHtml(e.date) + '</span>' : '') +
+        '</div>' +
+        '</header>' +
+        (metaItems ? '<div class="meta-row">' + metaItems + '</div>' : '') +
+        (e?.conclusion
+          ? '<div class="conclusion"><b>核心结论：</b>' + escHtml(e.conclusion) + '</div>'
+          : '') +
+        (e?.notes ? '<div class="notes"><b>备注：</b>' + escHtml(e.notes) + '</div>' : '') +
+        figHtml +
+        (srcLine ? '<footer class="card-src">来源：' + escHtml(srcLine) + '</footer>' : '') +
+        '</article>'
+      )
+    })
+    .join('\n')
+
+  const safeFileBase =
+    String(reportTitle || 'WB-Progress-Report')
+      .replace(/[<>:"/\\|?*\x00-\x1f\s]+/g, '_')
+      .slice(0, 60) +
+    '_' +
+    today
+
+  return (
+    '<!DOCTYPE html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<title>' +
+    escHtml(reportTitle) +
+    '</title>\n<style>\n' +
+    '@page { size: A4 portrait; margin: 11mm 13mm; }\n' +
+    '* { box-sizing: border-box; }\n' +
+    'body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif; color: #111827; background: #f3f4f6; -webkit-print-color-adjust: exact; print-color-adjust: exact; }\n' +
+    '.toolbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 20px; background: #ffffff; border-bottom: 1px solid #e5e7eb; box-shadow: 0 2px 8px rgba(15,23,42,.06); }\n' +
+    '.tb-title { font-size: 14px; font-weight: 600; color: #111827; }\n' +
+    '.tb-sub { font-size: 12px; color: #6b7280; margin-left: 8px; font-weight: 400; }\n' +
+    '.tb-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n' +
+    '.tb-btn { appearance: none; border: 1px solid #d1d5db; background: #fff; color: #1f2937; font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: 7px; cursor: pointer; }\n' +
+    '.tb-btn:hover { background: #f9fafb; }\n' +
+    '.tb-btn.primary { background: #2563eb; border-color: #2563eb; color: #fff; }\n' +
+    '.tb-btn.primary:hover { background: #1d4ed8; }\n' +
+    '.tb-btn.active { background: #eff6ff; border-color: #93c5fd; color: #1d4ed8; }\n' +
+    '.legacy-tip { max-width: 210mm; margin: 10px auto 0; padding: 8px 14px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.5; }\n' +
+    '.sheet { width: 210mm; min-height: 297mm; margin: 16px auto 32px; padding: 12mm 13mm; background: #fff; box-shadow: 0 4px 24px rgba(15,23,42,.08); border-radius: 6px; }\n' +
+    '.doc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 8px; margin-bottom: 12px; border-bottom: 1.5px solid #1e293b; }\n' +
+    '.doc-head h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: -0.01em; color: #0f172a; }\n' +
+    '.doc-meta { font-size: 9pt; color: #64748b; white-space: nowrap; }\n' +
+    '.cards { display: flex; flex-direction: column; gap: 10px; }\n' +
+    '.card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 11px; background: #fff; break-inside: avoid; page-break-inside: avoid; }\n' +
+    '.card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; margin-bottom: 5px; }\n' +
+    '.card-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }\n' +
+    '.card-head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }\n' +
+    '.idx { font-size: 8.5pt; font-weight: 700; color: #64748b; }\n' +
+    '.pill-proj { font-size: 8pt; font-weight: 600; color: #1d4ed8; background: #eff6ff; border: 1px solid #bfdbfe; padding: 1px 6px; border-radius: 4px; }\n' +
+    '.card-title { margin: 0; font-size: 10.5pt; font-weight: 700; color: #0f172a; word-break: break-word; }\n' +
+    '.badge { font-size: 8pt; font-weight: 600; padding: 1px 6px; border-radius: 4px; }\n' +
+    '.st-final { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }\n' +
+    '.st-cand { background: #eff6ff; color: #1d4ed8; border: 1px solid #bfdbfe; }\n' +
+    '.st-pre { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }\n' +
+    '.st-neg { background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; }\n' +
+    '.date { font-size: 8.5pt; color: #64748b; font-variant-numeric: tabular-nums; }\n' +
+    '.meta-row { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 8.5pt; color: #334155; margin-bottom: 5px; line-height: 1.45; }\n' +
+    '.conclusion { font-size: 9pt; line-height: 1.5; color: #0f172a; background: #f8fafc; border-left: 3px solid #2563eb; padding: 4px 8px; border-radius: 0 4px 4px 0; margin-bottom: 5px; white-space: pre-wrap; word-break: break-word; }\n' +
+    '.notes { font-size: 8.5pt; line-height: 1.45; color: #475569; margin-bottom: 6px; white-space: pre-wrap; word-break: break-word; }\n' +
+    '.fig-box { display: flex; justify-content: center; align-items: center; padding: 4px 0 2px; overflow: hidden; }\n' +
+    '.fig-svg svg { width: 100%; height: auto; max-height: 92mm; display: block; }\n' +
+    '.fig-img img { max-width: 100%; max-height: 92mm; width: auto; height: auto; display: block; }\n' +
+    'body.one-per-page .card { break-after: page; page-break-after: always; }\n' +
+    'body.one-per-page .card:last-child { break-after: auto; page-break-after: auto; }\n' +
+    'body.one-per-page .fig-svg svg, body.one-per-page .fig-img img { max-height: 205mm; }\n' +
+    '.fig-empty { color: #94a3b8; font-size: 9pt; padding: 24px 0; }\n' +
+    '.card-src { margin-top: 4px; font-size: 7.5pt; color: #94a3b8; word-break: break-all; }\n' +
+    '@media print {\n' +
+    '  body { background: #fff; }\n' +
+    '  .no-print { display: none !important; }\n' +
+    '  .sheet { width: auto; min-height: 0; margin: 0; padding: 0; box-shadow: none; border-radius: 0; }\n' +
+    '}\n' +
+    '</style>\n</head>\n<body>\n' +
+    '<div class="toolbar no-print">' +
+    '<div><span class="tb-title">' +
+    escHtml(reportTitle) +
+    '</span><span class="tb-sub">共 ' +
+    list.length +
+    ' 条记录 · 100% 矢量文字与标注</span></div>' +
+    '<div class="tb-actions">' +
+    '<button type="button" class="tb-btn active" id="btn-2up" onclick="setLayout(false)">每页 2 张</button>' +
+    '<button type="button" class="tb-btn" id="btn-1up" onclick="setLayout(true)">每页 1 张大图</button>' +
+    '<button type="button" class="tb-btn" onclick="downloadSelf()">下载 HTML</button>' +
+    '<button type="button" class="tb-btn primary" onclick="window.print()">打印 / 存储为矢量 PDF</button>' +
+    '</div></div>\n' +
+    (legacyCount > 0
+      ? '<div class="legacy-tip no-print">提示：其中 ' +
+        legacyCount +
+        ' 条记录是在本次升级前归档的，暂用旧缩略图展示；重新归档一次即可升级为 100% 矢量组图（当前文字与结论已全部为可复制矢量字）。</div>\n'
+      : '') +
+    '<main class="sheet">\n' +
+    '<header class="doc-head"><h1>' +
+    escHtml(reportTitle) +
+    '</h1><div class="doc-meta">' +
+    escHtml(today) +
+    ' · 共 ' +
+    list.length +
+    ' 项</div></header>\n' +
+    '<section class="cards">\n' +
+    cardsHtml +
+    '\n</section>\n</main>\n' +
+    '<script>\n' +
+    'function setLayout(onePerPage){\n' +
+    '  document.body.classList.toggle("one-per-page", !!onePerPage);\n' +
+    '  document.getElementById("btn-1up").classList.toggle("active", !!onePerPage);\n' +
+    '  document.getElementById("btn-2up").classList.toggle("active", !onePerPage);\n' +
+    '}\n' +
+    'function downloadSelf(){\n' +
+    '  const html = "<!DOCTYPE html>\\n" + document.documentElement.outerHTML;\n' +
+    '  const a = document.createElement("a");\n' +
+    '  a.href = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));\n' +
+    '  a.download = ' +
+    JSON.stringify(safeFileBase + '.html') +
+    ';\n' +
+    '  a.click();\n' +
+    '  setTimeout(() => URL.revokeObjectURL(a.href), 5000);\n' +
+    '}\n' +
+    '</script>\n</body>\n</html>'
+  )
+}
+
 function parseHexRgb255(hex) {
   const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '#000000').trim())
   if (!m) return { r: 0, g: 0, b: 0 }
