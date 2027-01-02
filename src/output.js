@@ -2782,8 +2782,10 @@ export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Repor
     '* { box-sizing: border-box; }\n' +
     'body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", Arial, sans-serif; color: #111827; background: #f3f4f6; -webkit-print-color-adjust: exact; print-color-adjust: exact; }\n' +
     '.toolbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 10px 20px; background: #ffffff; border-bottom: 1px solid #e5e7eb; box-shadow: 0 2px 8px rgba(15,23,42,.06); }\n' +
-    '.tb-title { font-size: 14px; font-weight: 600; color: #111827; }\n' +
-    '.tb-sub { font-size: 12px; color: #6b7280; margin-left: 8px; font-weight: 400; }\n' +
+    '.tb-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }\n' +
+    '.tb-title-input { font-size: 14px; font-weight: 600; color: #111827; border: 1px solid #d1d5db; border-radius: 6px; padding: 4px 9px; min-width: 220px; width: 280px; max-width: 48vw; background: #f9fafb; }\n' +
+    '.tb-title-input:focus { outline: none; border-color: #2563eb; background: #fff; box-shadow: 0 0 0 2px rgba(37,99,235,.15); }\n' +
+    '.tb-sub { font-size: 12px; color: #6b7280; font-weight: 400; }\n' +
     '.tb-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n' +
     '.tb-btn { appearance: none; border: 1px solid #d1d5db; background: #fff; color: #1f2937; font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: 7px; cursor: pointer; }\n' +
     '.tb-btn:hover { background: #f9fafb; }\n' +
@@ -2793,7 +2795,9 @@ export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Repor
     '.legacy-tip { max-width: 210mm; margin: 10px auto 0; padding: 8px 14px; border-radius: 8px; background: #fffbeb; border: 1px solid #fde68a; color: #92400e; font-size: 12px; line-height: 1.5; }\n' +
     '.sheet { width: 210mm; min-height: 297mm; margin: 16px auto 32px; padding: 12mm 13mm; background: #fff; box-shadow: 0 4px 24px rgba(15,23,42,.08); border-radius: 6px; }\n' +
     '.doc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; padding-bottom: 8px; margin-bottom: 12px; border-bottom: 1.5px solid #1e293b; }\n' +
-    '.doc-head h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: -0.01em; color: #0f172a; }\n' +
+    '.doc-head h1 { margin: 0; font-size: 16pt; font-weight: 700; letter-spacing: -0.01em; color: #0f172a; border-radius: 4px; padding: 1px 4px; margin-left: -4px; cursor: text; }\n' +
+    '.doc-head h1:hover { background: #f1f5f9; }\n' +
+    '.doc-head h1:focus { outline: 2px solid #93c5fd; background: #eff6ff; }\n' +
     '.doc-meta { font-size: 9pt; color: #64748b; white-space: nowrap; }\n' +
     '.cards { display: flex; flex-direction: column; gap: 10px; }\n' +
     '.card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 9px 11px; background: #fff; break-inside: avoid; page-break-inside: avoid; }\n' +
@@ -2824,12 +2828,13 @@ export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Repor
     '  body { background: #fff; }\n' +
     '  .no-print { display: none !important; }\n' +
     '  .sheet { width: auto; min-height: 0; margin: 0; padding: 0; box-shadow: none; border-radius: 0; }\n' +
+    '  .doc-head h1, .doc-head h1:hover, .doc-head h1:focus { background: transparent; outline: none; padding: 0; margin-left: 0; }\n' +
     '}\n' +
     '</style>\n</head>\n<body>\n' +
     '<div class="toolbar no-print">' +
-    '<div><span class="tb-title">' +
+    '<div class="tb-left"><input id="tb-title-input" class="tb-title-input" type="text" value="' +
     escHtml(reportTitle) +
-    '</span><span class="tb-sub">共 ' +
+    '" title="修改简报标题（同步更新 PDF 默认文件名）" aria-label="简报标题"><span class="tb-sub">共 ' +
     list.length +
     ' 条记录 · 100% 矢量文字与标注</span></div>' +
     '<div class="tb-actions">' +
@@ -2844,7 +2849,7 @@ export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Repor
         ' 条记录是在本次升级前归档的，暂用旧缩略图展示；重新归档一次即可升级为 100% 矢量组图（当前文字与结论已全部为可复制矢量字）。</div>\n'
       : '') +
     '<main class="sheet">\n' +
-    '<header class="doc-head"><h1>' +
+    '<header class="doc-head"><h1 id="doc-title" contenteditable="true" spellcheck="false" title="点击可直接修改标题">' +
     escHtml(reportTitle) +
     '</h1><div class="doc-meta">' +
     escHtml(today) +
@@ -2855,18 +2860,35 @@ export function buildArchiveReportHtml(entries, reportTitle = 'WB Progress Repor
     cardsHtml +
     '\n</section>\n</main>\n' +
     '<script>\n' +
+    'const REPORT_DATE = ' +
+    JSON.stringify(today) +
+    ';\n' +
+    'const tbInput = document.getElementById("tb-title-input");\n' +
+    'const docH1 = document.getElementById("doc-title");\n' +
+    'function syncTitle(val, from){\n' +
+    '  const clean = String(val || "").replace(/[\\r\\n]+/g, " ");\n' +
+    '  if (from !== "input" && tbInput && tbInput.value !== clean) tbInput.value = clean;\n' +
+    '  if (from !== "h1" && docH1 && docH1.textContent !== clean) docH1.textContent = clean;\n' +
+    '  if (tbInput) tbInput.setAttribute("value", clean);\n' +
+    '  document.title = clean.trim() || "WB 进展简报";\n' +
+    '}\n' +
+    'if (tbInput) tbInput.addEventListener("input", () => syncTitle(tbInput.value, "input"));\n' +
+    'if (docH1) {\n' +
+    '  docH1.addEventListener("input", () => syncTitle(docH1.textContent, "h1"));\n' +
+    '  docH1.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); docH1.blur(); } });\n' +
+    '}\n' +
     'function setLayout(onePerPage){\n' +
     '  document.body.classList.toggle("one-per-page", !!onePerPage);\n' +
     '  document.getElementById("btn-1up").classList.toggle("active", !!onePerPage);\n' +
     '  document.getElementById("btn-2up").classList.toggle("active", !onePerPage);\n' +
     '}\n' +
     'function downloadSelf(){\n' +
+    '  const curTitle = (tbInput ? tbInput.value : document.title).trim() || "WB_Progress_Report";\n' +
+    '  const safeBase = curTitle.replace(/[<>:"/\\\\|?*\\x00-\\x1f\\s]+/g, "_").slice(0, 60) + "_" + REPORT_DATE;\n' +
     '  const html = "<!DOCTYPE html>\\n" + document.documentElement.outerHTML;\n' +
     '  const a = document.createElement("a");\n' +
     '  a.href = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));\n' +
-    '  a.download = ' +
-    JSON.stringify(safeFileBase + '.html') +
-    ';\n' +
+    '  a.download = safeBase + ".html";\n' +
     '  a.click();\n' +
     '  setTimeout(() => URL.revokeObjectURL(a.href), 5000);\n' +
     '}\n' +

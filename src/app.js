@@ -859,7 +859,7 @@ let panels = [makePanel('Panel A', 'A')],
   exportCustomPrefix = '',
   lastExportArtifact = null,
   lastComposeTap = { key: '', time: 0 },
-  archiveProjectFilter = 'ALL',
+  archiveProjectFilter = (typeof localStorage !== 'undefined' && localStorage.getItem('gelfig_archive_last_proj_v1')) || 'ALL',
   archiveSectionFilter = 'ALL',
   archiveStatusFilter = 'ALL',
   archiveProteinFilter = '',
@@ -9877,7 +9877,7 @@ function run(action) {
     return task(saveCurrentPanelToArchive)
   }
   if (a === 'archProjFilter') {
-    archiveProjectFilter = decodeURIComponent(v || 'ALL')
+    setArchiveProjectFilter(decodeURIComponent(v || 'ALL'))
     archiveSectionFilter = 'ALL'
     archiveSelectedIds.clear()
     return openArchiveDialog(false)
@@ -9904,7 +9904,7 @@ function run(action) {
       archiveTree = [...archiveTree, { name: clean, sections: ['Fig 1', 'Fig 2', '补充重复', '未分类'] }]
       saveArchiveProjectTree(archiveTree)
     }
-    archiveProjectFilter = clean
+    setArchiveProjectFilter(clean)
     archiveSectionFilter = 'ALL'
     return openArchiveDialog(false)
   }
@@ -9920,7 +9920,7 @@ function run(action) {
     }
     if (!projObj.sections.includes(clean)) projObj.sections.push(clean)
     saveArchiveProjectTree(archiveTree)
-    archiveProjectFilter = projName
+    setArchiveProjectFilter(projName)
     archiveSectionFilter = clean
     return openArchiveDialog(false)
   }
@@ -10001,7 +10001,7 @@ function run(action) {
     if (archiveTree.some((p) => p.name === clean)) return toast('已存在同名课题「' + clean + '」')
     projObj.name = clean
     saveArchiveProjectTree(archiveTree)
-    archiveProjectFilter = clean
+    setArchiveProjectFilter(clean)
     return task(async () => {
       for (const e of archiveCache) {
         if ((e.project || '默认课题') === oldName) {
@@ -10022,7 +10022,7 @@ function run(action) {
     if (!confirm('确定删除课题「' + delName + '」吗？该课题下的归档条目会自动移至「' + fallbackProj + '」，不会丢失。')) return
     archiveTree = remaining
     saveArchiveProjectTree(archiveTree)
-    archiveProjectFilter = 'ALL'
+    setArchiveProjectFilter('ALL')
     archiveSectionFilter = 'ALL'
     return task(async () => {
       for (const e of archiveCache) {
@@ -13297,6 +13297,13 @@ async function renderPanelThumbDataUrl(panelObj, prebuiltSc = null, prebuiltSvg 
   }
 }
 
+function setArchiveProjectFilter(val) {
+  archiveProjectFilter = val || 'ALL'
+  try {
+    localStorage.setItem('gelfig_archive_last_proj_v1', archiveProjectFilter)
+  } catch {}
+}
+
 function ensureArchiveTreeNode(projName, secName = '未分类') {
   const pName = String(projName || '默认课题').trim() || '默认课题'
   const sName = String(secName || '未分类').trim() || '未分类'
@@ -13458,7 +13465,7 @@ async function saveCurrentPanelToArchive() {
   await putArchiveEntry(entry)
   archiveCache = await listArchiveEntries()
   if (archiveStatusFilter !== 'ALL' && archiveStatusFilter !== entry.status) archiveStatusFilter = 'ALL'
-  if (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== proj) archiveProjectFilter = proj
+  if (archiveProjectFilter !== 'ALL' && archiveProjectFilter !== proj) setArchiveProjectFilter(proj)
   if (archiveSectionFilter !== 'ALL' && archiveSectionFilter !== section) archiveSectionFilter = section
   if (archiveProteinFilter && !(entry.proteins || []).includes(archiveProteinFilter)) archiveProteinFilter = ''
   $('dialog').close()
@@ -13711,6 +13718,10 @@ async function openArchiveDialog(reload = true) {
     for (const pr of e.proteins || []) {
       if (pr) protFreq.set(pr, (protFreq.get(pr) || 0) + 1)
     }
+  }
+  if (archiveProjectFilter !== 'ALL' && !archiveTree.some((p) => p.name === archiveProjectFilter)) {
+    setArchiveProjectFilter('ALL')
+    archiveSectionFilter = 'ALL'
   }
   const selProjIdx = archiveProjectFilter !== 'ALL' ? archiveTree.findIndex((p) => p.name === archiveProjectFilter) : -1
   const projPills =
